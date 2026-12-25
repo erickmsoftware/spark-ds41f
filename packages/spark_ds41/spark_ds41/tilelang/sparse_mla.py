@@ -410,6 +410,7 @@ def sparse_mla_fwd_v41(
     emit_mxfp8: bool = False,
     apply_q_rope: bool = False,
     compact_smem: bool = False,
+    use_tree: bool = False,
 ):
     """Build one schedule of the sparse MLA kernel.
 
@@ -530,7 +531,16 @@ def sparse_mla_fwd_v41(
 
     @T.macro
     def gather_idx(
-        IdxIndices, IdxLengths, IdxPageTable, row, first, count, slots, base
+        IdxIndices,
+        IdxLengths,
+        IdxPageTable,
+        row,
+        first,
+        count,
+        slots,
+        base,
+        TreeSelfLogical=None,
+        TreeSelfSlot=None,
     ):
         # Map logical positions to physical slots through the row's page table.
         for i in T.Parallel(count):
@@ -539,9 +549,14 @@ def sparse_mla_fwd_v41(
             page = IdxPageTable[
                 row, T.min(T.max(logical, 0) // idx_page_size, idx_pages - 1)
             ]
+            phys = page * idx_page_size + logical % idx_page_size
+            if use_tree:
+                sl = TreeSelfLogical[row]
+                ss = TreeSelfSlot[row]
+                phys = T.if_then_else((sl >= 0) & (ss >= 0) & (logical == sl), ss, phys)
             slots[base + i] = T.if_then_else(
                 (pos < idx_width) & (pos < IdxLengths[row]) & (logical >= 0),
-                page * idx_page_size + logical % idx_page_size,
+                phys,
                 -1,
             )
 
@@ -1175,6 +1190,8 @@ def sparse_mla_fwd_v41(
         CosSin,
         Output,
         OutputSf=None,
+        TreeSelfLogical=None,
+        TreeSelfSlot=None,
     ):
         with T.Kernel(head_blocks, rows, threads=threads) as (hb, row):
             Q_shared = T.alloc_shared([block_H, D], dtype)
@@ -1253,6 +1270,8 @@ def sparse_mla_fwd_v41(
                         idx_blocks * BI,
                         slots,
                         swa_blocks * BI,
+                        TreeSelfLogical,
+                        TreeSelfSlot,
                     )
                 T.sync_threads()
                 stage_chunk(
@@ -1576,6 +1595,8 @@ def sparse_mla_fwd_v41(
         PartialStats,
         Output,
         OutputSf=None,
+        TreeSelfLogical=None,
+        TreeSelfSlot=None,
     ):
         with T.Kernel(segments, head_blocks, rows, threads=threads) as (seg, hb, row):
             pdl.chain()
@@ -1625,11 +1646,18 @@ def sparse_mla_fwd_v41(
                             row,
                             T.min(T.max(logical, 0) // idx_page_size, idx_pages - 1),
                         ]
+                        phys = page * idx_page_size + logical % idx_page_size
+                        if use_tree:
+                            sl = TreeSelfLogical[row]
+                            ss = TreeSelfSlot[row]
+                            phys = T.if_then_else(
+                                (sl >= 0) & (ss >= 0) & (logical == sl), ss, phys
+                            )
                         my_slot = T.if_then_else(
                             (pos < idx_width)
                             & (pos < IdxLengths[row])
                             & (logical >= 0),
-                            page * idx_page_size + logical % idx_page_size,
+                            phys,
                             -1,
                         )
                     P_slots[tx] = my_slot
@@ -2037,6 +2065,8 @@ def sparse_mla_fwd_v41(
                                 G * BI,
                                 slots,
                                 0,
+                                TreeSelfLogical,
+                                TreeSelfSlot,
                             )
                     else:
                         for c in T.serial(G):
@@ -2061,6 +2091,8 @@ def sparse_mla_fwd_v41(
                                     BI,
                                     slots,
                                     c * BI,
+                                    TreeSelfLogical,
+                                    TreeSelfSlot,
                                 )
                     T.sync_threads()
                     stage_chunk(
@@ -2183,6 +2215,186 @@ def sparse_mla_fwd_v41(
 
     out_dtype = T.float8_e4m3fn if emit_mxfp8 else dtype
     # SWA-only layers (idx_width == 0) compile without the indexed tensors.
+    if use_tree and idx_blocks:
+        if schedule == "extend":
+            if emit_mxfp8:
+
+                @T.prim_func
+                def sparse_mla(
+                    Q: T.Tensor([rows, heads, D], dtype),
+                    SwaRecords: T.StridedTensor(
+                        [swa_pool, swa_bytes], [swa_stride, 1], T.uint8
+                    ),
+                    SwaIndices: T.Tensor([rows, swa_width], T.int32),
+                    SwaLengths: T.Tensor([rows], T.int32),
+                    IdxRecords: T.StridedTensor(
+                        [idx_pool, idx_bytes], [idx_stride, 1], T.uint8
+                    ),
+                    IdxIndices: T.Tensor([rows, idx_width], T.int32),
+                    IdxLengths: T.Tensor([rows], T.int32),
+                    IdxPageTable: T.Tensor([rows, idx_pages], T.int32),
+                    Sinks: T.Tensor([heads], accum_dtype),
+                    Positions: T.Tensor([rows], T.int64),
+                    CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
+                    Output: T.Tensor([rows, heads, D], out_dtype),
+                    OutputSf: T.Tensor([rows, heads, blocks_per_head], T.uint8),
+                    TreeSelfLogical: T.Tensor([rows], T.int32),
+                    TreeSelfSlot: T.Tensor([rows], T.int32),
+                ):
+                    extend_body(
+                        Q,
+                        SwaRecords,
+                        SwaIndices,
+                        SwaLengths,
+                        IdxRecords,
+                        IdxIndices,
+                        IdxLengths,
+                        IdxPageTable,
+                        Sinks,
+                        Positions,
+                        CosSin,
+                        Output,
+                        OutputSf,
+                        TreeSelfLogical,
+                        TreeSelfSlot,
+                    )
+
+                return sparse_mla
+
+            @T.prim_func
+            def sparse_mla(
+                Q: T.Tensor([rows, heads, D], dtype),
+                SwaRecords: T.StridedTensor(
+                    [swa_pool, swa_bytes], [swa_stride, 1], T.uint8
+                ),
+                SwaIndices: T.Tensor([rows, swa_width], T.int32),
+                SwaLengths: T.Tensor([rows], T.int32),
+                IdxRecords: T.StridedTensor(
+                    [idx_pool, idx_bytes], [idx_stride, 1], T.uint8
+                ),
+                IdxIndices: T.Tensor([rows, idx_width], T.int32),
+                IdxLengths: T.Tensor([rows], T.int32),
+                IdxPageTable: T.Tensor([rows, idx_pages], T.int32),
+                Sinks: T.Tensor([heads], accum_dtype),
+                Positions: T.Tensor([rows], T.int64),
+                CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
+                Output: T.Tensor([rows, heads, D], dtype),
+                TreeSelfLogical: T.Tensor([rows], T.int32),
+                TreeSelfSlot: T.Tensor([rows], T.int32),
+            ):
+                extend_body(
+                    Q,
+                    SwaRecords,
+                    SwaIndices,
+                    SwaLengths,
+                    IdxRecords,
+                    IdxIndices,
+                    IdxLengths,
+                    IdxPageTable,
+                    Sinks,
+                    Positions,
+                    CosSin,
+                    Output,
+                    None,
+                    TreeSelfLogical,
+                    TreeSelfSlot,
+                )
+
+            return sparse_mla
+
+        if emit_mxfp8:
+
+            @T.prim_func
+            def sparse_mla(
+                Q: T.Tensor([rows, heads, D], dtype),
+                SwaRecords: T.StridedTensor(
+                    [swa_pool, swa_bytes], [swa_stride, 1], T.uint8
+                ),
+                SwaIndices: T.Tensor([rows, swa_width], T.int32),
+                SwaLengths: T.Tensor([rows], T.int32),
+                IdxRecords: T.StridedTensor(
+                    [idx_pool, idx_bytes], [idx_stride, 1], T.uint8
+                ),
+                IdxIndices: T.Tensor([rows, idx_width], T.int32),
+                IdxLengths: T.Tensor([rows], T.int32),
+                IdxPageTable: T.Tensor([rows, idx_pages], T.int32),
+                Sinks: T.Tensor([heads], accum_dtype),
+                Positions: T.Tensor([rows], T.int64),
+                CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
+                Partial: T.Tensor([rows, segments, heads, D], accum_dtype),
+                PartialStats: T.Tensor([rows, segments, heads, 2], accum_dtype),
+                Output: T.Tensor([rows, heads, D], out_dtype),
+                OutputSf: T.Tensor([rows, heads, blocks_per_head], T.uint8),
+                TreeSelfLogical: T.Tensor([rows], T.int32),
+                TreeSelfSlot: T.Tensor([rows], T.int32),
+            ):
+                decode_body(
+                    Q,
+                    SwaRecords,
+                    SwaIndices,
+                    SwaLengths,
+                    IdxRecords,
+                    IdxIndices,
+                    IdxLengths,
+                    IdxPageTable,
+                    Sinks,
+                    Positions,
+                    CosSin,
+                    Partial,
+                    PartialStats,
+                    Output,
+                    OutputSf,
+                    TreeSelfLogical,
+                    TreeSelfSlot,
+                )
+
+            return sparse_mla
+
+        @T.prim_func
+        def sparse_mla(
+            Q: T.Tensor([rows, heads, D], dtype),
+            SwaRecords: T.StridedTensor(
+                [swa_pool, swa_bytes], [swa_stride, 1], T.uint8
+            ),
+            SwaIndices: T.Tensor([rows, swa_width], T.int32),
+            SwaLengths: T.Tensor([rows], T.int32),
+            IdxRecords: T.StridedTensor(
+                [idx_pool, idx_bytes], [idx_stride, 1], T.uint8
+            ),
+            IdxIndices: T.Tensor([rows, idx_width], T.int32),
+            IdxLengths: T.Tensor([rows], T.int32),
+            IdxPageTable: T.Tensor([rows, idx_pages], T.int32),
+            Sinks: T.Tensor([heads], accum_dtype),
+            Positions: T.Tensor([rows], T.int64),
+            CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
+            Partial: T.Tensor([rows, segments, heads, D], accum_dtype),
+            PartialStats: T.Tensor([rows, segments, heads, 2], accum_dtype),
+            Output: T.Tensor([rows, heads, D], dtype),
+            TreeSelfLogical: T.Tensor([rows], T.int32),
+            TreeSelfSlot: T.Tensor([rows], T.int32),
+        ):
+            decode_body(
+                Q,
+                SwaRecords,
+                SwaIndices,
+                SwaLengths,
+                IdxRecords,
+                IdxIndices,
+                IdxLengths,
+                IdxPageTable,
+                Sinks,
+                Positions,
+                CosSin,
+                Partial,
+                PartialStats,
+                Output,
+                None,
+                TreeSelfLogical,
+                TreeSelfSlot,
+            )
+
+        return sparse_mla
+
     if schedule == "extend":
         if emit_mxfp8:
             if idx_blocks:
@@ -2517,6 +2729,7 @@ class SparseMlaV41Plan:
         self.segments, self.heads = routes.segments, routes.heads
         self.emit_mxfp8 = routes.emit_mxfp8
         self.apply_q_rope = routes.apply_q_rope
+        self.use_tree = routes.use_tree
 
     @staticmethod
     def routes(
@@ -2538,10 +2751,12 @@ class SparseMlaV41Plan:
         device="cuda",
         emit_mxfp8=False,
         apply_q_rope=False,
+        use_tree=False,
     ) -> SimpleNamespace:
         """The plan's segments, route bounds and kernels (``prepare.call``s by
         route name) for one layer shape."""
         shape = (heads, swa_width, idx_width, idx_page_size)
+        use_tree = bool(use_tree and idx_width > 0)
         config = dict(
             sm_scale=sm_scale,
             block_I=block_I,
@@ -2550,6 +2765,8 @@ class SparseMlaV41Plan:
             emit_mxfp8=emit_mxfp8,
             apply_q_rope=apply_q_rope,
         )
+        if use_tree:
+            config["use_tree"] = True
         sms = torch.cuda.get_device_properties(device).multi_processor_count
         block_H = min(block_H, tilelang.cdiv(heads, 16) * 16)
         threads = min(threads, 32 * min(8, (block_H // 16) * (block_I // 8)))
@@ -2679,6 +2896,7 @@ class SparseMlaV41Plan:
             extend_compact_max_rows=extend_compact_max_rows,
             emit_mxfp8=emit_mxfp8,
             apply_q_rope=apply_q_rope,
+            use_tree=use_tree,
             kernels=kernels,
         )
 
@@ -2722,6 +2940,8 @@ class SparseMlaV41Plan:
         idx_page_table=None,
         kernel=None,
         scratch=None,
+        tree_self_logical=None,
+        tree_self_idx_slot=None,
     ):
         """Attend over uint8 ``[pages, page_size * record_bytes]`` cache pages.
 
@@ -2754,8 +2974,14 @@ class SparseMlaV41Plan:
             cos_sin,
         )
         out_args = out if isinstance(out, tuple) else (out,)
+        tree_args = ()
+        if self.use_tree:
+            assert tree_self_logical is not None and tree_self_idx_slot is not None, (
+                "tree_self_logical and tree_self_idx_slot required when use_tree=True"
+            )
+            tree_args = (tree_self_logical, tree_self_idx_slot)
         if kernel in ("extend", "extend_compact"):
-            self.kernels[kernel](*args, *out_args)
+            self.kernels[kernel](*args, *out_args, *tree_args)
         else:
             assert rows <= self.decode_max_rows, (
                 f"{rows} rows exceed the decode route ({self.decode_max_rows})"
@@ -2765,5 +2991,5 @@ class SparseMlaV41Plan:
                     torch.empty(shape, dtype=dtype, device=q.device)
                     for shape, dtype in self.scratch_specs(rows, kernel)
                 ]
-            self.kernels[kernel](*args, *scratch, *out_args)
+            self.kernels[kernel](*args, *scratch, *out_args, *tree_args)
         return out

@@ -463,6 +463,14 @@ class DSparkContextCudaGraphs:
         self._pending_local = (desc, num_tokens, done_ev)
         return True
 
+    def has_pending_local(self, num_tokens: int) -> bool:
+        """Whether an async local projection matches ``num_tokens`` and its graph."""
+        pending = getattr(self, "_pending_local", None)
+        if pending is None or num_tokens <= 0:
+            return False
+        desc = self.manager.dispatch(1, num_tokens, None, 0)
+        return pending[0] == desc and pending[1] == num_tokens
+
     def finish_local_projection(self) -> None:
         """Join any in-flight async local projection onto the current stream."""
         pending = getattr(self, "_pending_local", None)
@@ -478,6 +486,7 @@ class DSparkContextCudaGraphs:
         num_tokens: int,
         *,
         context_kv_is_restored: bool = False,
+        tree_compact: tuple[torch.Tensor, torch.Tensor, int] | None = None,
     ) -> None:
         if context_kv_is_restored:
             self.finish_local_projection()
@@ -492,6 +501,18 @@ class DSparkContextCudaGraphs:
         pending = getattr(self, "_pending_local", None)
         if pending is not None and pending[0] == desc and pending[1] == num_tokens:
             self.finish_local_projection()
+            if tree_compact is not None:
+                src_row, dst_row, tree_num_reqs = tree_compact
+                if tree_num_reqs > 0:
+                    from spark_ds41.spec_decode.top2_tree import compact_rows_bf16
+
+                    buf = (
+                        self.local_proj
+                        if self._split_tp_main_proj
+                        else self.hidden_states
+                    )
+                    assert buf is not None
+                    compact_rows_bf16(buf, src_row, dst_row, tree_num_reqs)
             self.manager.run_fullgraph(desc)
             return
         self.finish_local_projection()

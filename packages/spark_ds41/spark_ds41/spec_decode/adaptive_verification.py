@@ -435,6 +435,10 @@ class AdaptiveVerificationManager:
         self._one_stream_rate = None
         if self._calibration is not None:
             self._calibration.reset(req_idx)
+        ts = getattr(self, "_tree_state", None)
+        if ts is not None:
+            ts.runner_up_tokens[req_idx].fill_(-1)
+            ts.top2_margins[req_idx].fill_(1e6)
 
     def apply_staged_writes(self) -> None:
         """Set the new requests' confidences to 1 in one launch."""
@@ -850,9 +854,8 @@ class AdaptiveVerificationManager:
             base_rows = int(num_non_draft_tokens.sum())
         expected_tokens = base_tokens + np.concatenate(([0.0], np.cumsum(scores)))
         rows = base_rows + np.arange(len(scores) + 1)
-        utilities = expected_tokens / self._step_cost(
-            rows, num_sampling_requests=cost_reqs
-        )
+        costs = self._step_cost(rows, num_sampling_requests=cost_reqs)
+        utilities = expected_tokens / costs
         best = int(np.argmax(utilities))
         draft_budget = max_draft_budget if one_stream else best
         cutoff = 0.0
@@ -867,6 +870,49 @@ class AdaptiveVerificationManager:
             if req_is_lite is not None and np.all(req_is_lite[verifying_mask]):
                 # The device has one cutoff a step: lite's own needs a lite-only step.
                 cutoff = max(cutoff, lite_tau)
+        extra_slots = int(getattr(self, "_tree_extra_slots", 0))
+        has_lite_req = req_is_lite is not None and bool(np.any(req_is_lite))
+        budget_for_calib = draft_budget
+        if (
+            extra_slots > 0
+            and not one_stream
+            and not has_lite_req
+            and num_reqs > 1
+            and num_verification_reqs == num_reqs
+            and bool(np.all(dspark_verifying))
+            and draft_budget > 0
+            and draft_budget < max_draft_budget
+            and cutoff > 0.0
+            and len(scores) > 0
+        ):
+            tau_b = float(getattr(self, "_tree_tau_batched", 0.15))
+            p_hit0 = float(getattr(self, "_tree_p_hit0", 0.52))
+            live_mask = valid & (survival_probability >= cutoff)
+            live_counts = live_mask.sum(axis=1)
+            s_prefix = np.ones_like(survival_probability)
+            if step_steps > 1:
+                s_prefix[:, 1:] = survival_probability[:, :-1]
+            leaf_ev_upper = np.where(
+                live_mask, s_prefix * (1.0 - stale_f64) * p_hit0, -1.0
+            )
+            donatable = (
+                (live_counts >= 1)
+                & (live_counts < eligible_drafts)
+                & (leaf_ev_upper.max(axis=1) >= tau_b)
+            )
+            donatable_reqs = int(donatable.sum())
+            if donatable_reqs > 0:
+                k_ref = min(draft_budget, len(scores) - 1)
+                marginal_s = float(
+                    expected_tokens[k_ref]
+                    * (costs[k_ref + 1] - costs[k_ref])
+                    / costs[k_ref]
+                )
+                draft_budget = min(
+                    max_draft_budget,
+                    draft_budget + extra_slots * donatable_reqs,
+                )
+                cutoff = max(cutoff, min(BATCH_CUTOFF_CAP, marginal_s))
         self._step_cutoff = cutoff
         # The confidences come from an estimator that learns only from admitted
         # live drafts, so a long run of empty budgets -- or of device DeadRows
@@ -901,13 +947,16 @@ class AdaptiveVerificationManager:
             idle = 0
         self._steps_without_drafts = idle
         if calibration is not None:
-            # The device verifies the best ``draft_budget`` drafts above the cutoff.
+            # The device verifies the best ``budget_for_calib`` drafts above the cutoff;
+            # exclude donated top-2 tree slots so RequestCalibration stays unbiased.
             calibration.floor[slots] = (
                 np.inf
-                if draft_budget == 0
+                if budget_for_calib == 0
                 else max(
                     self._step_cutoff,
-                    float(scores[draft_budget - 1]) if draft_budget < len(scores) else 0.0,
+                    float(scores[budget_for_calib - 1])
+                    if budget_for_calib < len(scores)
+                    else 0.0,
                 )
             )
         logger.debug(

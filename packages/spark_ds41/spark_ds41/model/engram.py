@@ -273,19 +273,33 @@ class NgramHashState(nn.Module):
         """Declare the TileLang hash of every Engram layer. The runner's token ids
         and the model state's lookback window are int32 (profiling's window takes
         the ids' dtype)."""
+        from spark_ds41.spec_decode.top2_tree import TreeDecodeConfig
         from spark_ds41.tilelang import prepare
         from spark_ds41.tilelang.engram_hash import engram_hash_kernel
 
-        call = prepare.call(
-            engram_hash_kernel,
-            self._tl_geometry[0].shape[0],
-            self._tl_token_map.numel(),
-            "int32",
-            "int32",
-        )
-        prepare.declare(lambda: [call])
+        calls = [
+            prepare.call(
+                engram_hash_kernel,
+                self._tl_geometry[0].shape[0],
+                self._tl_token_map.numel(),
+                "int32",
+                "int32",
+            )
+        ]
+        if TreeDecodeConfig.from_env().enabled:
+            calls.append(
+                prepare.call(
+                    engram_hash_kernel,
+                    self._tl_geometry[0].shape[0],
+                    self._tl_token_map.numel(),
+                    "int32",
+                    "int32",
+                    use_tree=True,
+                )
+            )
+        prepare.declare(lambda: calls)
 
-    def run_native(self, ids, starts, history, out):
+    def run_native(self, ids, starts, history, out, *, tree_depth=None):
         """Hash ``ids`` for every Engram layer into ``out`` [T, layers, 24]; the
         hash finds the image tokens (the sentinel's ids) itself."""
         from spark_ds41.tilelang.engram_hash import engram_hash
@@ -308,6 +322,7 @@ class NgramHashState(nn.Module):
             out,
             self.num_seqs,
             self.num_tokens,
+            tree_depth=tree_depth,
         )
 
     def forward(

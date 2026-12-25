@@ -58,9 +58,10 @@ def _mla_options(
     decode_max_rows=None,
     split_max_rows=None,
     apply_q_rope=False,
+    use_tree=False,
 ):
     """``SparseMlaV41Plan``'s arguments for one layer shape."""
-    return (heads, swa_width, idx_width, idx_page), dict(
+    opts = dict(
         swa_page_size=swa_page,
         max_rows=max_rows,
         device=device,
@@ -69,31 +70,42 @@ def _mla_options(
         emit_mxfp8=True,
         apply_q_rope=apply_q_rope,
     )
+    if use_tree:
+        opts["use_tree"] = True
+    return (heads, swa_width, idx_width, idx_page), opts
 
 
 # Plans are kernels only, so layers of one shape share them.
 @functools.cache
-def _mla_plan(*shape):
-    args, kwargs = _mla_options(*shape)
+def _mla_plan(*shape, use_tree=False):
+    args, kwargs = _mla_options(*shape, use_tree=use_tree)
     return SparseMlaV41Plan(*args, **kwargs)
 
 
-def _mla_calls(*shape) -> list:
+def _mla_calls(*shape, use_tree=False) -> list:
     """The kernel calls ``_mla_plan(*shape)`` makes."""
-    args, kwargs = _mla_options(*shape)
+    args, kwargs = _mla_options(*shape, use_tree=use_tree)
     return SparseMlaV41Plan.calls(*args, **kwargs)
 
 
 @functools.cache
-def _index_plan(width, page_size, candidates, candidate_blocks):
+def _index_plan(width, page_size, candidates, candidate_blocks, use_tree=False):
     return IndexerV41Plan(
-        width, page_size, candidates=candidates, candidate_blocks=candidate_blocks
+        width,
+        page_size,
+        candidates=candidates,
+        candidate_blocks=candidate_blocks,
+        use_tree=use_tree,
     )
 
 
-def _index_calls(width, page_size, candidates, candidate_blocks) -> list:
+def _index_calls(width, page_size, candidates, candidate_blocks, use_tree=False) -> list:
     return IndexerV41Plan.calls(
-        width, page_size, candidates=candidates, candidate_blocks=candidate_blocks
+        width,
+        page_size,
+        candidates=candidates,
+        candidate_blocks=candidate_blocks,
+        use_tree=use_tree,
     )
 
 
@@ -123,6 +135,9 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
             self.capacity,
             self.rotary_emb.cos_sin_cache.device,
         )
+        from spark_ds41.spec_decode.top2_tree import TreeDecodeConfig
+
+        tree_on = (not self.is_draft) and TreeDecodeConfig.from_env().enabled
         index, chunks = {}, {}
         if self.indexer is not None:
             reindex = self.layer_id > self.candidate_source_layer
@@ -136,8 +151,20 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
                 self._index_page,
                 reindex,
                 self.layer_id == self.candidate_source_layer,
+                False,
             )
-            index = {"decode": full, "prefill": full}
+            full_decode = (
+                (
+                    width,
+                    self._index_page,
+                    reindex,
+                    self.layer_id == self.candidate_source_layer,
+                    True,
+                )
+                if tree_on
+                else full
+            )
+            index = {"decode": full_decode, "prefill": full}
             chunks = {"decode": self.DECODE_CHUNK, "prefill": self.INDEX_CHUNK}
             if self._short_index_shape is not None:
                 rows, pages = self._short_index_shape
@@ -171,10 +198,15 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
     def _plan_calls(self) -> list:
         """The kernels this layer's plans make (``_build_tilelang_plans``) and its
         MXFP4 quantizers launch, as ``prepare.call``s."""
+        from spark_ds41.spec_decode.top2_tree import TreeDecodeConfig
+
+        tree_on = (not self.is_draft) and TreeDecodeConfig.from_env().enabled
         mla, index, _ = self._plan_args()
         calls = (
             _mla_calls(*mla) if getattr(self, "n_local_heads", 1) > 0 else []
         )
+        if tree_on and self.compress_ratio > 0 and getattr(self, "n_local_heads", 1) > 0:
+            calls.extend(_mla_calls(*mla, use_tree=True))
         sp_mla = self._sp_mla_plan_args()
         if sp_mla is not None:
             calls.extend(_mla_calls(*sp_mla))
@@ -264,9 +296,17 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
 
     def _build_tilelang_plans(self) -> SimpleNamespace:
         mla_args, index_args, chunks = self._plan_args()
+        from spark_ds41.spec_decode.top2_tree import TreeDecodeConfig
+
+        tree_on = (not self.is_draft) and TreeDecodeConfig.from_env().enabled
         mla = (
             _mla_plan(*mla_args)
             if getattr(self, "n_local_heads", 1) > 0
+            else None
+        )
+        mla_decode_tree = (
+            _mla_plan(*mla_args, use_tree=True)
+            if tree_on and self.compress_ratio > 0 and getattr(self, "n_local_heads", 1) > 0
             else None
         )
         sp_mla_args = self._sp_mla_plan_args()
@@ -285,6 +325,13 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
                 (*metadata_specs, *mla.scratch_specs(split_rows))
                 for metadata_specs in self._attention_workspace_specs.values()
             )
+        tree_reservations = ()
+        if mla_decode_tree is not None:
+            t_rows = min(mla_decode_tree.decode_max_rows, self.capacity)
+            tree_reservations = tuple(
+                (*metadata_specs, *mla_decode_tree.scratch_specs(t_rows))
+                for metadata_specs in self._attention_workspace_specs.values()
+            )
         overlap_specs = self._decode_overlap_workspace_specs(self.DECODE_CHUNK)
         self._scratch_reservations = (
             *(
@@ -298,8 +345,11 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
             ),
             *((overlap_specs,) if overlap_specs else ()),
             *mla_reservations,
+            *tree_reservations,
         )
-        return SimpleNamespace(mla=mla, sp_mla=sp_mla, index=index)
+        return SimpleNamespace(
+            mla=mla, mla_decode_tree=mla_decode_tree, sp_mla=sp_mla, index=index
+        )
 
     def reserve_profile_scratch(self) -> None:
         """Reserve this layer's largest borrows (``_build_tilelang_plans``) in the
@@ -371,6 +421,8 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
         candidate_lengths=None,
         candidate_output=None,
         candidate_output_lengths=None,
+        tree_self_logical=None,
+        tree_self_k_slot=None,
     ):
         plans = self._tilelang()
         plan = plans.index[mode]
@@ -392,6 +444,8 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
             candidate_out=candidate_output,
             candidate_out_lengths=candidate_output_lengths,
             scratch=scratch,
+            tree_self_logical=tree_self_logical,
+            tree_self_k_slot=tree_self_k_slot,
         )
 
     def _attend(
@@ -414,7 +468,23 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
                 idx_page_table=indices["indexed_page_table"],
             )
         plans = self._tilelang()
-        plan = plans.sp_mla if sp_full_heads else plans.mla
+        tree_self_logical = indices.get("tree_self_logical")
+        tree_self_idx_slot = indices.get("tree_self_idx_slot")
+        use_tree_plan = (
+            not sp_full_heads
+            and mode == "decode"
+            and tree_self_logical is not None
+            and tree_self_idx_slot is not None
+            and plans.mla_decode_tree is not None
+        )
+        if use_tree_plan:
+            indexed["tree_self_logical"] = tree_self_logical
+            indexed["tree_self_idx_slot"] = tree_self_idx_slot
+        plan = (
+            plans.sp_mla
+            if sp_full_heads
+            else (plans.mla_decode_tree if use_tree_plan else plans.mla)
+        )
         sinks = self._sp_attn_sink if sp_full_heads else self.attn_sink
         plan.run(
             q,

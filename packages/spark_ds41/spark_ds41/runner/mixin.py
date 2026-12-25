@@ -180,6 +180,9 @@ class SparkModelRunnerMixin:
                 SparkModelRunnerMixin._arm_mid_cut(
                     self, input_batch, (*args, *kwargs.values())
                 )
+                SparkModelRunnerMixin._prepare_top2_tree_step_if_enabled(
+                    self, input_batch, (*args, *kwargs.values())
+                )
                 return SparkModelRunnerMixin._mark_contiguous_logits_rows(
                     self, input_batch
                 )
@@ -258,8 +261,141 @@ class SparkModelRunnerMixin:
     _real_dummy_token_ids: Any = None
     _real_ring_prepared: bool = False
     _sink_decoding: Any = None
+    _tree_cfg: Any = None
+    _tree_state: Any = None
+    _tree_step_active: bool = False
     copy_drafter: Any = None
     _prompt_rows: PromptRows | None = None
+
+    def _ensure_tree_state(self):
+        from spark_ds41.spec_decode.top2_tree import TreeDecodeConfig, TreeDecodeState
+
+        cfg = self._tree_cfg
+        if cfg is None:
+            cfg = TreeDecodeConfig.from_env()
+            self._tree_cfg = cfg
+        if not cfg.enabled:
+            return None
+        ts = self._tree_state
+        spec = getattr(self, "speculator", None)
+        if spec is None or type(spec).__name__ != "DSparkSpeculator":
+            return None
+        if ts is None:
+            ts = TreeDecodeState(
+                int(self.max_num_reqs),
+                int(self.max_num_tokens),
+                int(spec.num_speculative_steps),
+                self.device,
+                max_leaves=cfg.max_leaves,
+            )
+            self._tree_state = ts
+        ms = getattr(self, "model_state", None)
+        if ms is not None:
+            ms._tree_state = ts
+        spec._tree_state = ts
+        av = getattr(self, "adaptive_verification", None)
+        if av is not None:
+            av._tree_state = ts
+            av._tree_extra_slots = int(cfg.extra_slots)
+            av._tree_tau_batched = float(cfg.tau_leaf_batched)
+            av._tree_p_hit0 = float(cfg.p_hit[0])
+        if not hasattr(self, "_tree_stats_steps"):
+            self._tree_stats_steps = 0
+        return ts
+
+    def _prepare_top2_tree_step_if_enabled(
+        self, input_batch: InputBatch, prepared_from: tuple
+    ) -> None:
+        ts = getattr(self, "_tree_state", None)
+        if ts is None:
+            ts = self._ensure_tree_state()
+        if ts is not None:
+            self._prepare_top2_tree_step(input_batch, prepared_from, ts)
+
+    def _prepare_top2_tree_step(
+        self, input_batch: InputBatch, prepared_from: tuple, ts: Any
+    ) -> None:
+        from spark_ds41.spec_decode.top2_tree import (
+            pack_top2_tree_into,
+            reset_linear_tree,
+        )
+
+        ts._last_compacted_hidden_ptr = 0
+        ts._last_compacted_hidden_rows = 0
+        ms = getattr(self, "model_state", None)
+        spec = getattr(self, "speculator", None)
+        dead_cut = getattr(self, "_dead_row_cut", None)
+        av = getattr(self, "adaptive_verification", None)
+        batch_req_state = next(
+            (v for v in prepared_from if hasattr(v, "has_prefill")),
+            input_batch,
+        )
+        has_prefill = bool(
+            getattr(batch_req_state, "has_prefill", False)
+            or getattr(input_batch, "has_prefill", False)
+        )
+        lite_ids = getattr(ms, "_lite_req_ids", None)
+        has_lite = bool(lite_ids and not lite_ids.isdisjoint(input_batch.req_ids))
+        mid_cut_armed = getattr(spec, "mid_cut_before", None) is not None
+        eligible = bool(
+            not has_prefill
+            and not has_lite
+            and not mid_cut_armed
+            and input_batch.num_draft_tokens > 0
+            and av is not None
+            and dead_cut is not None
+            and int(getattr(self, "_step_draft_steps", ts.num_speculative_steps))
+            <= ts.num_speculative_steps
+            and self._batch_verifies_greedily(
+                input_batch.idx_mapping_np,
+                input_batch.num_reqs,
+                input_batch.num_draft_tokens,
+                input_batch.has_structured_output_reqs,
+            )
+        )
+        if eligible:
+            cfg = self._tree_cfg
+            pack_top2_tree_into(
+                input_batch.input_ids,
+                input_batch.positions,
+                input_batch.idx_mapping,
+                input_batch.query_start_loc,
+                input_batch.seq_lens,
+                self.req_states.prefill_len.gpu,
+                input_batch.cu_num_logits,
+                dead_cut,
+                av._confidence_probs,
+                input_batch.is_padding,
+                ts,
+                tau_leaf=cfg.tau_for(input_batch.num_reqs),
+                tau_free=cfg.tau_free_for(input_batch.num_reqs),
+                max_leaves=cfg.max_leaves,
+                num_tokens_padded=input_batch.num_tokens_after_padding,
+                allow_swap=cfg.allow_swap,
+                swap_margin=cfg.swap_margin,
+                p_hit=cfg.p_hit,
+                record_stats=cfg.stats_every > 0,
+            )
+            self._tree_step_active = True
+            if ms is not None:
+                ms._tree_step_active = True
+                ms._tree_step_num_reqs = int(input_batch.num_reqs)
+            if spec is not None:
+                spec._tree_step_active = True
+        else:
+            reset_linear_tree(
+                input_batch.query_start_loc,
+                ts,
+                int(input_batch.num_reqs),
+                int(input_batch.num_tokens),
+                int(input_batch.num_tokens_after_padding),
+            )
+            self._tree_step_active = False
+            if ms is not None:
+                ms._tree_step_active = False
+                ms._tree_step_num_reqs = 0
+            if spec is not None:
+                spec._tree_step_active = False
     routed_experts_capturer: Any = None
     sink: Any = None
 
@@ -1854,6 +1990,81 @@ class SparkModelRunnerMixin:
         self.req_states.register_warmups()
         if getattr(self, "copy_drafter", None) is not None:
             self.copy_drafter.register_warmups()
+
+        ts = self._ensure_tree_state()
+        if ts is not None:
+            from spark_ds41.spec_decode.top2_tree import (
+                compact_all_caches_by_row_kernel,
+                compact_post_verify_kernel,
+                compact_rows_bf16_batch_kernel,
+                compact_rows_bf16_kernel,
+                compact_rows_f32_kernel,
+                compact_sink_state_kernel,
+                mask_tree_sink_flags_kernel,
+                pack_top2_tree_kernel,
+                reset_linear_tree_kernel,
+                scatter_top2_buffers_kernel,
+                tree_greedy_rejection_fused_kernel,
+                tree_greedy_rejection_kernel,
+            )
+
+            hidden_size = int(self.model_config.get_hidden_size())
+            tp_size = get_tensor_model_parallel_world_size()
+            spec = self.speculator
+            draft_steps = int(getattr(spec, "num_draft_steps", ts.num_speculative_steps))
+            step_depths = tuple(dict.fromkeys((draft_steps, ts.num_speculative_steps)))
+            sink_rej = self.sink is not None
+            k_cand = int(self.sink.num_candidates) if sink_rej else 0
+            n_alts = int(self.sink.num_alternates) if sink_rej else 0
+            layouts = [(4, 1, 0, 0)]
+            if sink_rej:
+                layouts.append((2 * k_cand, k_cand, k_cand, n_alts))
+            rej_calls = [
+                (
+                    tree_greedy_rejection_kernel,
+                    (d + 1, dt, tp_size, pw, ts.max_leaves, "int64", io),
+                    {},
+                )
+                for d in step_depths
+                for dt in ("int32", "int64")
+                for pw, io, _k, _na in layouts
+            ] + [
+                (
+                    tree_greedy_rejection_fused_kernel,
+                    (d + 1, dt, tp_size, pw, ts.max_leaves, "int64", io, k_v, na_v),
+                    {},
+                )
+                for d in step_depths
+                for dt in ("int32", "int64")
+                for pw, io, k_v, na_v in layouts
+            ]
+            extra_bf16 = []
+            spec_inner = getattr(getattr(spec, "model", None), "model", None)
+            main_proj = getattr(spec_inner, "main_proj", None)
+            local_proj_w = getattr(main_proj, "output_size_per_partition", None)
+            if local_proj_w is not None and int(local_proj_w) != hidden_size:
+                extra_bf16.append((compact_rows_bf16_kernel, (int(local_proj_w),), {}))
+            if self.sink is not None:
+                extra_bf16.append(
+                    (compact_rows_bf16_kernel, (4 * int(self.sink.num_candidates),), {})
+                )
+            tilelang_inputs.declare(
+                lambda: [
+                    (pack_top2_tree_kernel, (ts.num_speculative_steps, ts.max_leaves, "int64"), {}),
+                    (reset_linear_tree_kernel, (), {}),
+                    (mask_tree_sink_flags_kernel, (), {}),
+                    *rej_calls,
+                    (compact_post_verify_kernel, (hidden_size,), {}),
+                    (compact_rows_bf16_kernel, (hidden_size,), {}),
+                    (compact_all_caches_by_row_kernel, (), {}),
+                    (compact_rows_bf16_batch_kernel, (), {}),
+                    (scatter_top2_buffers_kernel, (ts.num_speculative_steps, "int64"), {}),
+                    (scatter_top2_buffers_kernel, (ts.num_speculative_steps, "int32"), {}),
+                    (compact_rows_f32_kernel, (), {}),
+                    (compact_sink_state_kernel, (), {}),
+                    *extra_bf16,
+                ]
+            )
         if self.is_pooling_model:
             tilelang_inputs.declare(
                 tilelang_inputs.post_update_num_computed_tokens_calls
@@ -2402,8 +2613,14 @@ class SparkModelRunnerMixin:
                     self.sink.num_candidates,
                 )
                 if cut_cols is None:
+                    flags_for_cut = (
+                        self._tree_state.sink_flags_cut[: sink_flags.shape[0]]
+                        if getattr(self, "_tree_step_active", False)
+                        and self._tree_state is not None
+                        else sink_flags
+                    )
                     cut_cols = self.sink.cut_cols(
-                        sink_flags,
+                        flags_for_cut,
                         drafts,
                         input_batch.cu_num_logits,
                         input_batch.num_reqs,
@@ -2443,9 +2660,15 @@ class SparkModelRunnerMixin:
             if rejection:
                 assert self.sink is not None and sink_flags is not None
                 # The rank that holds a sunk draft's column masks it.
+                flags_for_cut = (
+                    self._tree_state.sink_flags_cut[: sink_flags.shape[0]]
+                    if getattr(self, "_tree_step_active", False)
+                    and self._tree_state is not None
+                    else sink_flags
+                )
                 self.sink.cut(
                     local_logits,
-                    sink_flags,
+                    flags_for_cut,
                     drafts,
                     input_batch.cu_num_logits,
                     input_batch.num_reqs,
@@ -2468,7 +2691,93 @@ class SparkModelRunnerMixin:
         )
         dead_row_cut = getattr(self, "_dead_row_cut", None)
         fused_alts: torch.Tensor | None = None
-        if has_lite_relax and row_topk is not None:
+        if getattr(self, "_tree_step_active", False) and self._tree_state is not None:
+            from spark_ds41.spec_decode.top2_tree import (
+                compact_post_verify,
+                compact_rows_bf16,
+                tree_greedy_rejection_sample_fused,
+            )
+
+            ts = self._tree_state
+            self._tree_step_active = False
+            rec_stats = bool(self._tree_cfg is not None and self._tree_cfg.stats_every > 0)
+            if row_topk is not None:
+                assert self.sink is not None
+                verify_pairs = row_topk
+                p_width = 2 * int(self.sink.num_candidates)
+                i_offset = int(self.sink.num_candidates)
+                alt_k = int(self.sink.num_candidates) if rejection else 0
+                n_alts = int(self.sink.num_alternates) if rejection else 0
+            else:
+                assert pairs is not None
+                verify_pairs = pairs
+                p_width = 4
+                i_offset = 1
+                alt_k = 0
+                n_alts = 0
+            sampled, num_sampled, num_rejected, fused_alts = (
+                tree_greedy_rejection_sample_fused(
+                    verify_pairs,
+                    drafts,
+                    input_batch.cu_num_logits,
+                    input_batch.query_start_loc,
+                    greedy_steps,
+                    input_batch.seq_lens,
+                    self.sampler.req_states.prefill_len.gpu,
+                    ts,
+                    input_batch.idx_mapping,
+                    pair_width=p_width,
+                    idx_offset=i_offset,
+                    k=alt_k,
+                    num_alternates=n_alts,
+                    sink_flags=sink_flags if rejection else None,
+                    record_stats=rec_stats,
+                )
+            )
+            if rejection and row_topk is None and local_logits is not None:
+                compact_rows_bf16(
+                    local_logits.view(torch.bfloat16),
+                    ts.tree_win_src_row,
+                    ts.tree_win_dst_row,
+                    input_batch.num_reqs,
+                )
+            get_columns = getattr(self.model, "get_sink_residual_columns", None)
+            sink_cols = get_columns() if callable(get_columns) else None
+            compact_post_verify(
+                sample_hidden_states
+                if sample_hidden_states.dtype == torch.bfloat16
+                else None,
+                sink_flags if rejection else None,
+                self.sink.row_values if (rejection and self.sink is not None) else None,
+                sink_cols,
+                ts.tree_win_src_row,
+                ts.tree_win_dst_row,
+                input_batch.num_reqs,
+            )
+            if sample_hidden_states.dtype == torch.bfloat16:
+                ts._last_compacted_hidden_ptr = int(sample_hidden_states.data_ptr())
+                ts._last_compacted_hidden_rows = int(sample_hidden_states.shape[0])
+            else:
+                ts._last_compacted_hidden_ptr = 0
+                ts._last_compacted_hidden_rows = 0
+            if rec_stats:
+                self._tree_stats_steps = getattr(self, "_tree_stats_steps", 0) + 1
+                every = int(self._tree_cfg.stats_every)
+                if self._tree_stats_steps == 10 or self._tree_stats_steps % every == 0:
+                    from vllm.distributed.parallel_state import (
+                        get_tensor_model_parallel_rank,
+                    )
+                    from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+
+                    if get_tensor_model_parallel_rank() == 0:
+                        with gpu_sync_allowed():
+                            s_vals = self._tree_state.stats.cpu().tolist()
+                        logger.info(
+                            "DSPARK_TOP2_STATS step=%d vals=%s",
+                            self._tree_stats_steps,
+                            s_vals,
+                        )
+        elif has_lite_relax and row_topk is not None:
             from spark_ds41.sampling.lite_greedy import (
                 lite_greedy_rejection_sample_fused,
             )
@@ -3606,15 +3915,25 @@ class SparkModelRunnerMixin:
             if self.sink.config.has_secondary_gate and callable(get_bos)
             else None
         )
+        tree_active = bool(getattr(self, "_tree_step_active", False))
         flags = self.sink.flags(
             columns,
             input_batch.logits_indices,
             input_batch.cu_num_logits,
             input_batch.num_reqs,
-            getattr(self, "_dead_row_cut", None),
+            None if tree_active else getattr(self, "_dead_row_cut", None),
             sample_hidden_states=sample_hidden_states,
             bos_hidden=bos_hidden,
         )
+        if tree_active and self._tree_state is not None:
+            from spark_ds41.spec_decode.top2_tree import mask_tree_sink_flags
+
+            mask_tree_sink_flags(
+                flags,
+                input_batch.is_padding,
+                self._tree_state.tree_is_leaf,
+                self._tree_state.sink_flags_cut,
+            )
         return flags
 
     def _sink_flags_and_cut_cols(
@@ -4221,6 +4540,9 @@ class SparkModelRunnerMixin:
     def prepare_inputs(self, *args: Any, **kwargs: Any) -> InputBatch:
         input_batch = super().prepare_inputs(*args, **kwargs)
         self._arm_mid_cut(input_batch, (*args, *kwargs.values()))
+        self._prepare_top2_tree_step_if_enabled(
+            input_batch, (*args, *kwargs.values())
+        )
         return self._mark_contiguous_logits_rows(input_batch)
 
     def _spark_try_sample(
@@ -4310,6 +4632,7 @@ class SparkModelRunnerMixin:
                     and hasattr(head, "packed_bf16_exponent_base")
                     and self.sink.num_candidates <= 16
                     and hasattr(self.sink, "flags_and_cut_cols")
+                    and not getattr(self, "_tree_step_active", False)
                 ):
                     shard = head.shard_indices
                     sink_flags, cut_cols = self._sink_flags_and_cut_cols(

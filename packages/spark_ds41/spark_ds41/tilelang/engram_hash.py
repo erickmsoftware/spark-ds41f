@@ -196,7 +196,11 @@ def build_geometry(
 
 @tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True})
 def engram_hash_kernel(
-    layers: int, vocab: int, ids_dtype: str = "int64", history_dtype: str = "int64"
+    layers: int,
+    vocab: int,
+    ids_dtype: str = "int64",
+    history_dtype: str = "int64",
+    use_tree: bool = False,
 ):
     """``out`` may be any ``[rows, layers, 24]`` view with a contiguous head
     dimension: a layer-major buffer's permutation writes each layer's plane."""
@@ -208,22 +212,10 @@ def engram_hash_kernel(
     out_rows = T.dynamic("out_rows")
     out_token_stride, out_layer_stride = T.dynamic("out_token_stride, out_layer_stride")
 
-    @T.prim_func
-    def engram_hash(
-        ids: T.Tensor((tokens,), ids_dtype),
-        starts: T.Tensor((seqs1,), T.int32),
-        history: T.StridedTensor(
-            (history_rows, HISTORY), (history_stride, 1), history_dtype
-        ),
-        token_map: T.Tensor((vocab,), T.int64),
-        multipliers: T.Tensor((layers, LAGS), T.int64),
-        primes: T.Tensor((layers, HEADS), T.int64),
-        offsets: T.Tensor((layers, HEADS), T.int64),
-        out: T.StridedTensor(
-            (out_rows, layers, HEADS), (out_token_stride, out_layer_stride, 1), T.int64
-        ),
-        num_seqs: T.Tensor((1,), T.int32),
-        num_tokens: T.Tensor((1,), T.int32),
+    @T.macro
+    def _body(
+        ids, starts, history, token_map, multipliers, primes, offsets,
+        out, num_seqs, num_tokens, tree_depth,
     ):
         with T.Kernel(tokens, threads=threads) as t:
             pdl.chain()
@@ -254,21 +246,91 @@ def engram_hash_kernel(
                     for lag in T.unroll(LAGS):
                         source = T.alloc_var(T.int64)
                         source = T.int64(-1)
-                        relative = t - start - lag
-                        if relative >= 0:
-                            raw = T.cast(ids[t - lag], T.int64)
-                            if raw >= 0 and raw < vocab and raw != IMAGE_SENTINEL:
-                                source = token_map[raw]
-                        elif relative >= -HISTORY:
-                            raw = T.cast(history[request, HISTORY + relative], T.int64)
-                            if raw >= 0 and raw < vocab and raw != IMAGE_SENTINEL:
-                                source = token_map[raw]
+                        if use_tree:
+                            relative = tree_depth[t] - lag
+                            if lag == 0:
+                                raw = T.cast(ids[t], T.int64)
+                                if raw >= 0 and raw < vocab and raw != IMAGE_SENTINEL:
+                                    source = token_map[raw]
+                            elif relative >= 0:
+                                raw = T.cast(ids[start + relative], T.int64)
+                                if raw >= 0 and raw < vocab and raw != IMAGE_SENTINEL:
+                                    source = token_map[raw]
+                            elif relative >= -HISTORY:
+                                raw = T.cast(history[request, HISTORY + relative], T.int64)
+                                if raw >= 0 and raw < vocab and raw != IMAGE_SENTINEL:
+                                    source = token_map[raw]
+                        else:
+                            relative = t - start - lag
+                            if relative >= 0:
+                                raw = T.cast(ids[t - lag], T.int64)
+                                if raw >= 0 and raw < vocab and raw != IMAGE_SENTINEL:
+                                    source = token_map[raw]
+                            elif relative >= -HISTORY:
+                                raw = T.cast(history[request, HISTORY + relative], T.int64)
+                                if raw >= 0 and raw < vocab and raw != IMAGE_SENTINEL:
+                                    source = token_map[raw]
                         blocked = blocked or source == -1
                         if lag < order:
                             value = T.if_then_else(blocked, pad, source)
                             mixed = mixed ^ (value * multipliers[layer, lag])
                     prime = primes[layer, head]
                     out[t, layer, head] = mixed % prime + offsets[layer, head]
+
+    if not use_tree:
+
+        @T.prim_func
+        def engram_hash(
+            ids: T.Tensor((tokens,), ids_dtype),
+            starts: T.Tensor((seqs1,), T.int32),
+            history: T.StridedTensor(
+                (history_rows, HISTORY), (history_stride, 1), history_dtype
+            ),
+            token_map: T.Tensor((vocab,), T.int64),
+            multipliers: T.Tensor((layers, LAGS), T.int64),
+            primes: T.Tensor((layers, HEADS), T.int64),
+            offsets: T.Tensor((layers, HEADS), T.int64),
+            out: T.StridedTensor(
+                (out_rows, layers, HEADS),
+                (out_token_stride, out_layer_stride, 1),
+                T.int64,
+            ),
+            num_seqs: T.Tensor((1,), T.int32),
+            num_tokens: T.Tensor((1,), T.int32),
+        ):
+            _body(
+                ids, starts, history, token_map, multipliers, primes, offsets,
+                out, num_seqs, num_tokens, None,
+            )
+
+        return engram_hash
+
+    tree_len = T.dynamic("tree_len")
+
+    @T.prim_func
+    def engram_hash(
+        ids: T.Tensor((tokens,), ids_dtype),
+        starts: T.Tensor((seqs1,), T.int32),
+        history: T.StridedTensor(
+            (history_rows, HISTORY), (history_stride, 1), history_dtype
+        ),
+        token_map: T.Tensor((vocab,), T.int64),
+        multipliers: T.Tensor((layers, LAGS), T.int64),
+        primes: T.Tensor((layers, HEADS), T.int64),
+        offsets: T.Tensor((layers, HEADS), T.int64),
+        out: T.StridedTensor(
+            (out_rows, layers, HEADS),
+            (out_token_stride, out_layer_stride, 1),
+            T.int64,
+        ),
+        num_seqs: T.Tensor((1,), T.int32),
+        num_tokens: T.Tensor((1,), T.int32),
+        tree_depth: T.Tensor((tree_len,), T.int32),
+    ):
+        _body(
+            ids, starts, history, token_map, multipliers, primes, offsets,
+            out, num_seqs, num_tokens, tree_depth,
+        )
 
     return engram_hash
 
@@ -284,6 +346,8 @@ def engram_hash(
     out: torch.Tensor,
     num_seqs: torch.Tensor,
     num_tokens: torch.Tensor,
+    *,
+    tree_depth: torch.Tensor | None = None,
 ) -> None:
     """Hash ``ids`` ([T], int32 or int64; T may include padding past the live count
     ``starts[-1]``) into ``out`` ([>= T, layers, 24] int64, any view with contiguous
@@ -292,12 +356,15 @@ def engram_hash(
     ids, oldest first."""
     if ids.numel() == 0:
         return
+    use_tree = tree_depth is not None
     kernel = engram_hash_kernel(
         multipliers.shape[0],
         token_map.numel(),
         str(ids.dtype).removeprefix("torch."),
         str(history.dtype).removeprefix("torch."),
+        use_tree=use_tree,
     )
+    extra = (tree_depth,) if use_tree else ()
     kernel(
         ids,
         starts,
@@ -309,6 +376,7 @@ def engram_hash(
         out,
         num_seqs,
         num_tokens,
+        *extra,
     )
 
 

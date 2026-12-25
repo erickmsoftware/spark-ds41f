@@ -757,6 +757,89 @@ class DFlashSpeculator(DraftModelSpeculator):
         )
         num_query_tokens = num_reqs * step_query_per_req
 
+        tree_compact = None
+        if (
+            not dummy_run
+            and not is_profile
+            and getattr(self, "_tree_step_active", False)
+        ):
+            self._tree_step_active = False
+            ts = getattr(self, "_tree_state", None)
+            if ts is not None:
+                prev_ptr = getattr(ts, "_last_compacted_hidden_ptr", 0)
+                prev_rows = getattr(ts, "_last_compacted_hidden_rows", 0)
+                ts._last_compacted_hidden_ptr = 0
+                ts._last_compacted_hidden_rows = 0
+                if num_reqs > 0:
+                    preparer = getattr(self, "_context_preparer", None)
+                    _get_ced = getattr(
+                        getattr(self, "model_state", None), "get_ced_indices", None
+                    )
+                    _ced_idx = _get_ced() if _get_ced is not None else None
+                    _is_streamed = getattr(self.model, "is_streamed_context_states", None)
+                    _streamed = bool(
+                        aux_hidden_states
+                        and not context_kv_is_restored
+                        and _ced_idx is None
+                        and callable(_is_streamed)
+                        and _is_streamed(aux_hidden_states)
+                    )
+                    has_pending = getattr(preparer, "has_pending_local", None)
+                    async_tree_compact = bool(
+                        _ced_idx is None
+                        and not context_kv_is_restored
+                        and not _streamed
+                        and bool(aux_hidden_states)
+                        and preparer is not None
+                        and callable(has_pending)
+                        and has_pending(num_target_tokens)
+                    )
+                    if async_tree_compact:
+                        tree_compact = (
+                            ts.tree_win_src_row,
+                            ts.tree_win_dst_row,
+                            num_reqs,
+                        )
+                        if last_hidden_states is not None and not (
+                            int(last_hidden_states.data_ptr()) == prev_ptr
+                            and prev_rows >= num_target_tokens
+                        ):
+                            from spark_ds41.spec_decode.top2_tree import (
+                                compact_rows_bf16,
+                            )
+
+                            compact_rows_bf16(
+                                last_hidden_states,
+                                ts.tree_win_src_row,
+                                ts.tree_win_dst_row,
+                                num_reqs,
+                            )
+                    else:
+                        from spark_ds41.spec_decode.top2_tree import (
+                            compact_rows_bf16_batch,
+                        )
+
+                        tensors = []
+                        if aux_hidden_states:
+                            tensors.extend(aux_hidden_states)
+                        if last_hidden_states is not None and not (
+                            int(last_hidden_states.data_ptr()) == prev_ptr
+                            and prev_rows >= num_target_tokens
+                        ):
+                            tensors.append(last_hidden_states)
+                        if tensors:
+                            bcache = getattr(self, "_tree_bf16_batch_cache", None)
+                            if bcache is None:
+                                bcache = {}
+                                self._tree_bf16_batch_cache = bcache
+                            compact_rows_bf16_batch(
+                                tensors,
+                                ts.tree_win_src_row,
+                                ts.tree_win_dst_row,
+                                num_reqs,
+                                cache=bcache,
+                            )
+
         dspark_pool = None
         if not dummy_run and not is_profile:
             from spark_ds41.expert_slots.cache import GlobalExpertSlotPool
@@ -940,7 +1023,9 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         if use_context_graph:
             assert self._context_preparer is not None
-            self._context_preparer.run(aux_hidden_states, num_target_tokens)
+            self._context_preparer.run(
+                aux_hidden_states, num_target_tokens, tree_compact=tree_compact
+            )
         elif not context_kv_is_restored:
             context_positions = self.context_positions[:num_target_tokens]
             packed_context_slots = None

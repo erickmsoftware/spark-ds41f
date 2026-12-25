@@ -42,6 +42,11 @@ class DeepseekV41Metadata:
     # every row of a decode step; in a mixed step, the rows attention keeps on the
     # decode plan so their arithmetic does not depend on the step.
     num_decode_tokens: int = 0
+    tree_depth: torch.Tensor | None = None
+    tree_parent: torch.Tensor | None = None
+    tree_is_leaf: torch.Tensor | None = None
+    tree_self_logical: torch.Tensor | None = None
+    tree_self_slot: torch.Tensor | None = None
 
 
 def _group_geometry(kv_cache_spec) -> tuple[int, int, bool]:
@@ -57,13 +62,26 @@ def tilelang_builder_kernels(kv_cache_spec, max_requests: int) -> list:
     """The TileLang metadata kernels a builder of ``kv_cache_spec``'s group launches
     for ``max_requests`` requests, as ``prepare.call``s. The attention layers that
     own the group's caches declare them; the builder finds them prepared."""
+    from spark_ds41.spec_decode.top2_tree import TreeDecodeConfig
     from spark_ds41.tilelang import metadata as tl_metadata
     from spark_ds41.tilelang import prepare
 
     ratio, page, circular = _group_geometry(kv_cache_spec)
-    return [
+    calls = [
         prepare.call(tl_metadata.builder_kernel, max_requests, page, ratio, circular)
     ]
+    if TreeDecodeConfig.from_env().enabled:
+        calls.append(
+            prepare.call(
+                tl_metadata.builder_kernel,
+                max_requests,
+                page,
+                ratio,
+                circular,
+                use_tree=True,
+            )
+        )
+    return calls
 
 
 # The slot-mapping rows a builder publishes: the cache writers' slot dtype.
@@ -72,6 +90,8 @@ SLOT_DTYPE = torch.int64
 
 class DeepseekV41MetadataBuilder(AttentionMetadataBuilder):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
+    _use_tree: bool = False
+    _tree_state: object = None
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
@@ -90,6 +110,42 @@ class DeepseekV41MetadataBuilder(AttentionMetadataBuilder):
         self.reqs = alloc((self.tokens,), torch.int32)
         self.slots = alloc((self.tokens,), SLOT_DTYPE)
         self.lengths = alloc((self.tokens,), torch.int32)
+        import re as _re
+        from spark_ds41.spec_decode.top2_tree import TreeDecodeConfig
+
+        model_cfg = getattr(vllm_config, "model_config", None)
+        hf_cfg = getattr(model_cfg, "hf_config", None)
+        text_cfg = (
+            getattr(model_cfg, "hf_text_config", None)
+            or getattr(hf_cfg, "text_config", None)
+            or hf_cfg
+        )
+        num_hidden = getattr(text_cfg, "num_hidden_layers", None)
+        is_target_group = bool(layer_names)
+        if num_hidden is not None:
+            # Mixed CED decoder + drafter KV groups contain both target layers
+            # (< num_hidden) and drafter layers (>= num_hidden). Enable tree
+            # buffers whenever the group contains any target layer; the drafter's
+            # separate MetadataBuilder never has _tree_state bound so it stays linear.
+            has_layer_idx = False
+            has_target_layer = False
+            for lname in layer_names:
+                m = _re.search(r"layers\.(\d+)", lname)
+                if m is not None:
+                    has_layer_idx = True
+                    if int(m.group(1)) < int(num_hidden):
+                        has_target_layer = True
+                        break
+            if has_layer_idx:
+                is_target_group = has_target_layer
+        self._use_tree = bool(TreeDecodeConfig.from_env().enabled and is_target_group)
+        self._tree_state = None
+        if self._use_tree:
+            self.tree_self_logical = alloc((self.tokens,), torch.int32)
+            self.tree_self_slot = alloc((self.tokens,), torch.int32)
+        else:
+            self.tree_self_logical = None
+            self.tree_self_slot = None
         # The attention layers owning this group's caches declare these kernels;
         # here, and at every rebuild, they are cache hits.
         for function, args, kwargs in tilelang_builder_kernels(
@@ -136,24 +192,51 @@ class DeepseekV41MetadataBuilder(AttentionMetadataBuilder):
         """
         from spark_ds41.tilelang import metadata as tl_metadata
 
-        tl_metadata.builder(
-            query_start_loc,
-            seq_lens,
-            block_table,
-            slot_mapping,
-            self.starts,
-            self.request_positions,
-            self.counts,
-            self.positions,
-            self.reqs,
-            self.slots,
-            self.lengths,
-            num_reqs,
-            num_tokens,
-            page=self.page,
-            ratio=self.ratio,
-            circular=self.circular,
-        )
+        ts = self._tree_state if self._use_tree else None
+        if ts is not None:
+            tl_metadata.builder(
+                query_start_loc,
+                seq_lens,
+                block_table,
+                slot_mapping,
+                self.starts,
+                self.request_positions,
+                self.counts,
+                self.positions,
+                self.reqs,
+                self.slots,
+                self.lengths,
+                num_reqs,
+                num_tokens,
+                page=self.page,
+                ratio=self.ratio,
+                circular=self.circular,
+                tree_depth=ts.tree_depth,
+                tree_is_leaf=ts.tree_is_leaf,
+                tree_leaf_slot_id=ts.tree_leaf_slot_id,
+                tree_self_logical=self.tree_self_logical,
+                tree_self_slot=self.tree_self_slot,
+                tree_scratch_page=0,
+            )
+        else:
+            tl_metadata.builder(
+                query_start_loc,
+                seq_lens,
+                block_table,
+                slot_mapping,
+                self.starts,
+                self.request_positions,
+                self.counts,
+                self.positions,
+                self.reqs,
+                self.slots,
+                self.lengths,
+                num_reqs,
+                num_tokens,
+                page=self.page,
+                ratio=self.ratio,
+                circular=self.circular,
+            )
 
     def _metadata(self, cm, table):
         is_decode = (
@@ -168,6 +251,7 @@ class DeepseekV41MetadataBuilder(AttentionMetadataBuilder):
             )[2]
         else:
             decode_tokens = 0
+        ts = self._tree_state if self._use_tree else None
         return DeepseekV41Metadata(
             cm.num_actual_tokens,
             cm.num_reqs,
@@ -184,6 +268,11 @@ class DeepseekV41MetadataBuilder(AttentionMetadataBuilder):
             is_decode,
             cm.max_seq_len,
             num_decode_tokens=decode_tokens,
+            tree_depth=ts.tree_depth if ts is not None else None,
+            tree_parent=ts.tree_parent if ts is not None else None,
+            tree_is_leaf=ts.tree_is_leaf if ts is not None else None,
+            tree_self_logical=self.tree_self_logical if ts is not None else None,
+            tree_self_slot=self.tree_self_slot if ts is not None else None,
         )
 
 

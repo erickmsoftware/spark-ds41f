@@ -616,6 +616,10 @@ class DSparkSpeculator(DFlashSpeculator):
         # calibrates on the top-2 margin (tilelang/confidence.py). With a zero branch
         # margin the runner-up changes no draft.
         self._enable_top2_branch: bool = True
+        self._last_propose_has_top2: bool = False
+        self._last_propose_active_steps: int = 0
+        self._tree_state: Any = None
+        self._tree_step_active: bool = False
         # Set by ``load_model``: whether the draft steps measure the margin and the
         # head takes it.
         self._confidence_margin: bool = False
@@ -1185,6 +1189,7 @@ class DSparkSpeculator(DFlashSpeculator):
         # Sequential Markov sampling over the backbone's output hidden states.
         n_spec = self.num_speculative_steps
         active_steps = _resolve_active_spec_steps(self, num_speculative_tokens)
+        self._last_propose_active_steps = int(active_steps)
         is_compact = compact_query and active_steps < n_spec
         step_width = active_steps if is_compact else n_spec
         num_sample = num_reqs * step_width
@@ -1297,6 +1302,7 @@ class DSparkSpeculator(DFlashSpeculator):
                 if self.use_confidence_head:
                     confidence_markov_embeds.append(markov_embed)
             if local_head:
+                self._last_propose_has_top2 = False
                 bias = self.model.compute_local_markov_bias(markov_embed)
                 if self.draft_logits is None and not _needs_logits_for_acceptance(self):
                     draft_sampled_i = self.model.sample_local_draft_logits(
@@ -1314,6 +1320,7 @@ class DSparkSpeculator(DFlashSpeculator):
                 continue
             if vocab_parallel:
                 use_top2 = self._enable_top2_branch
+                self._last_propose_has_top2 = bool(use_top2)
                 pairs = self._greedy_shard_pairs[:num_reqs]
                 if use_accel_markov:
                     coupled_temp = getattr(self, "_coupled_temperature", None)
@@ -1476,9 +1483,11 @@ class DSparkSpeculator(DFlashSpeculator):
         ``draft_indices``), avoiding the full-vocabulary ``-inf`` fill,
         per-step scatter, and full-vocabulary sampler scan.
         """
+        self._last_propose_has_top2 = False
         assert self._draft_topk is not None
         n_spec = self.num_speculative_steps
         active_steps = _resolve_active_spec_steps(self, num_speculative_tokens)
+        self._last_propose_active_steps = int(active_steps)
         is_compact = compact_query and active_steps < n_spec
         step_width = active_steps if is_compact else n_spec
         num_sample = num_reqs * step_width
@@ -1638,9 +1647,49 @@ class DSparkSpeculator(DFlashSpeculator):
             cudagraph_runtime_mode,
             **run_kwargs,
         )
+        self._last_propose_has_top2 = False
         self._sample_sequential(
             num_reqs,
             head_hidden,
             num_speculative_tokens=num_speculative_tokens,
             compact_query=compact_query,
         )
+
+
+    @torch.inference_mode()
+    def propose(self, *args, **kwargs) -> torch.Tensor:
+        self._last_propose_active_steps = 0
+        draft_tokens = super().propose(*args, **kwargs)
+        ts = self._tree_state
+        if (
+            ts is not None
+            and not kwargs.get("dummy_run", False)
+            and not kwargs.get("is_profile", False)
+        ):
+            input_batch = args[0] if args else kwargs["input_batch"]
+            num_reqs = input_batch.num_reqs
+            if num_reqs > 0:
+                n_spec = self.num_speculative_steps
+                num_spec_tokens = kwargs.get("num_speculative_tokens", None)
+                recorded_steps = int(getattr(self, "_last_propose_active_steps", 0))
+                if recorded_steps > 0:
+                    active_spec = min(recorded_steps, n_spec)
+                else:
+                    active_spec = (
+                        n_spec
+                        if num_spec_tokens is None
+                        else min(int(num_spec_tokens), n_spec)
+                    )
+                from spark_ds41.spec_decode.top2_tree import scatter_top2_buffers
+
+                scatter_top2_buffers(
+                    ts.runner_up_tokens,
+                    ts.top2_margins,
+                    self.draft_runner_up_tokens,
+                    self.draft_top2_margins,
+                    input_batch.idx_mapping,
+                    num_reqs,
+                    active_spec,
+                    bool(self._last_propose_has_top2),
+                )
+        return draft_tokens

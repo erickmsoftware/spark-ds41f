@@ -2040,3 +2040,36 @@ def test_spark_mixin_init_subclass_wraps_shadowed_runner_hooks():
 
     assert runner.sample_tokens(None) == "ok"
     assert ctx_events == ["start:6", "orig_sample", "finish"]
+
+
+def test_tree_extra_slots_gated_by_uncertainty():
+    """Verify extra_slots donates 0 on high-confidence (code-like) batches and
+    donates extra_slots * donatable_reqs on uncertain (prose-like) batches."""
+    req_ids = {"r0": 8, "r1": 8, "r2": 8, "r3": 8}
+    drafts = {"r0": list(range(7)), "r1": list(range(7)), "r2": list(range(7)), "r3": list(range(7))}
+
+    def run_case(conf_val: float, extra_slots: int):
+        confs = np.full((4, 7), conf_val, dtype=np.float32)
+        mgr = make_manager(confs, row_cost=0.049)
+        mgr.num_draft_steps = 7
+        mgr.req_states.req_id_to_index = {f"r{i}": i for i in range(4)}
+        mgr.calibrated_confidence = True
+        mgr._tree_extra_slots = extra_slots
+        mgr._tree_tau_batched = 0.15
+        mgr._tree_p_hit0 = 0.52
+        total = mgr.get_num_tokens(req_ids, drafts)
+        return total, mgr._step_cutoff, mgr._batch_budget[2]
+
+    # High confidence (code-like): max leaf EV = (1 - 0.90) * 0.52 = 0.052 < 0.15 -> 0 donated.
+    t_hi_0, c_hi_0, b_hi_0 = run_case(0.90, 0)
+    t_hi_1, c_hi_1, b_hi_1 = run_case(0.90, 1)
+    assert t_hi_1 == t_hi_0
+    assert c_hi_1 == c_hi_0
+    assert b_hi_1 == b_hi_0
+
+    # Uncertain (prose-like): max leaf EV = (1 - 0.65) * 0.52 = 0.182 >= 0.15 -> donates!
+    t_lo_0, _, b_lo_0 = run_case(0.65, 0)
+    t_lo_1, _, b_lo_1 = run_case(0.65, 1)
+    if 0 < b_lo_0 < 4 * 7:
+        assert b_lo_1 > b_lo_0
+        assert t_lo_1 > t_lo_0
