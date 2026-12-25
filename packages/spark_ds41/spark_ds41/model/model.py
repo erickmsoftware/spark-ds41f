@@ -1425,7 +1425,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         return int(src)
 
     def prepare_disk_engram(
-        self, input_ids, query_start_loc, lookback_token_ids, early=None
+        self,
+        input_ids,
+        query_start_loc,
+        lookback_token_ids,
+        early=None,
+        *,
+        tree_depth=None,
     ):
         """Hash this step's tokens and queue each disk Engram table's rows; each
         Engram layer's forward gathers them. ``early`` ([tokens, layers, 24] int64 on
@@ -1470,6 +1476,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 query_start_loc,
                 lookback_token_ids,
                 self.prepared_engram_hashes[:tokens],
+                tree_depth=tree_depth,
             )
             stream = (
                 torch.cuda.current_stream(input_ids.device)
@@ -1536,6 +1543,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             query_start_loc,
             lookback_token_ids,
             self.prepared_engram_hashes[:tokens],
+            tree_depth=tree_depth,
         )
         stream = (
             torch.cuda.current_stream(input_ids.device)

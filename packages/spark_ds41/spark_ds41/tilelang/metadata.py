@@ -46,7 +46,9 @@ def _search_steps(requests: int) -> int:
 
 
 @tilelang.jit(pass_configs=_PASS)
-def builder_kernel(max_requests: int, page: int, ratio: int, circular: bool):
+def builder_kernel(
+    max_requests: int, page: int, ratio: int, circular: bool, use_tree: bool = False
+):
     """A metadata builder's ``requests`` and ``tokens`` in one launch: the request
     blocks first (``ceil((max_requests + 1) / 128)``), then the token blocks (the
     first ``ceil(nt / 128)`` blocks of rows). The two parts read only the step's
@@ -61,21 +63,12 @@ def builder_kernel(max_requests: int, page: int, ratio: int, circular: bool):
     steps = _search_steps(max_requests)
     request_blocks = (max_requests + 1 + _BLOCK - 1) // _BLOCK
 
-    @T.prim_func
-    def metadata_builder(
-        starts: T.Tensor((starts_len,), T.int32),
-        seq: T.Tensor((seq_len,), T.int32),
-        table: T.StridedTensor((table_rows, table_cols), (table_stride, 1), T.int32),
-        input_slots: T.Tensor((slot_rows,), T.int64),
-        out_starts: T.Tensor((max_requests + 1,), T.int32),
-        request_positions: T.Tensor((max_requests,), T.int64),
-        counts: T.Tensor((2,), T.int32),
-        positions: T.Tensor((cover,), T.int64),
-        reqs: T.Tensor((cover,), T.int32),
-        slots: T.Tensor((cover,), T.int64),
-        visible: T.Tensor((cover,), T.int32),
-        nr: T.int32,
-        nt: T.int32,
+    @T.macro
+    def _builder_body(
+        starts, seq, table, input_slots, out_starts, request_positions, counts,
+        positions, reqs, slots, visible, tree_depth, tree_is_leaf,
+        tree_leaf_slot_id, tree_self_logical, tree_self_slot,
+        tree_scratch_page, nr, nt,
     ):
         with T.Kernel(request_blocks + T.ceildiv(cover, _BLOCK), threads=_BLOCK) as bx:
             pdl.chain()
@@ -115,22 +108,79 @@ def builder_kernel(max_requests: int, page: int, ratio: int, circular: bool):
                     start = T.if_then_else(live, starts[lo], 0)
                     end = T.if_then_else(live, starts[lo + 1], 0)
                     sq = T.if_then_else(live, seq[lo], 0)
-                    pos = (
-                        T.Cast(T.int64, sq) - T.Cast(T.int64, end - start) + (t - start)
-                    )
+                    if use_tree:
+                        is_leaf = live & (tree_is_leaf[t] != T.uint8(0))
+                        lin_pos = (
+                            T.Cast(T.int64, sq) - T.Cast(T.int64, end - start) + (t - start)
+                        )
+                        pos = T.if_then_else(
+                            is_leaf,
+                            T.Cast(T.int64, sq)
+                            - T.Cast(T.int64, end - start)
+                            + T.Cast(T.int64, tree_depth[t]),
+                            lin_pos,
+                        )
+                    else:
+                        is_leaf = False
+                        lin_pos = (
+                            T.Cast(T.int64, sq) - T.Cast(T.int64, end - start) + (t - start)
+                        )
+                        pos = lin_pos
                     input_slot = T.if_then_else(t < nt, input_slots[t], T.int64(-1))
                     if circular:
                         valid0 = live & (pos >= 0)
                     else:
                         valid0 = live & (pos >= 0) & (input_slot >= 0)
                     logical = T.truncdiv(pos, ratio)
-                    page_col = T.int64(0) if circular else T.truncdiv(logical, page)
-                    valid1 = valid0 & (page_col < table_cols)
-                    block = T.if_then_else(
-                        valid1, T.Cast(T.int64, table[lo, page_col]), T.int64(0)
-                    )
-                    valid = valid1 & (block > 0)
-                    slot = block * page + T.truncmod(logical, page)
+                    if use_tree and (circular or ratio == 1):
+                        # Disjoint slot in the request's own allocated block at lin_pos
+                        # (for main-chain tokens pos == lin_pos; for leaves lin_pos is
+                        # the unused trailing draft position). Under BLHNC all KV cache
+                        # groups alias at Block 0, so ratio-1 caches (SWA, ratio-1
+                        # main/indexer, compressor state ring) never touch Block 0.
+                        slot_logical = T.truncdiv(lin_pos, ratio)
+                        page_col = (
+                            T.int64(0)
+                            if circular
+                            else T.truncdiv(slot_logical, page)
+                        )
+                        valid1 = valid0 & (lin_pos >= 0) & (page_col < table_cols)
+                        block = T.if_then_else(
+                            valid1, T.Cast(T.int64, table[lo, page_col]), T.int64(0)
+                        )
+                        valid = valid1 & (block > 0)
+                        slot = block * page + T.truncmod(slot_logical, page)
+                    else:
+                        page_col = (
+                            T.int64(0) if circular else T.truncdiv(logical, page)
+                        )
+                        valid1 = valid0 & (page_col < table_cols)
+                        block = T.if_then_else(
+                            valid1, T.Cast(T.int64, table[lo, page_col]), T.int64(0)
+                        )
+                        valid = valid1 & (block > 0)
+                        if use_tree:
+                            # Ratio > 1 (compressed ratio-2 main KV & indexer K): all
+                            # ratio-2 caches share a single FullAttention BLHNC group
+                            # with disjoint Block-0 slices; no ratio-1 group touches
+                            # Block 0.
+                            leaf_off = tree_leaf_slot_id[t]
+                            use_scratch = (
+                                is_leaf
+                                & (tree_scratch_page >= 0)
+                                & (leaf_off >= 0)
+                                & (leaf_off < page)
+                            )
+                            leaf_slot = T.Cast(T.int64, tree_scratch_page) * page + T.Cast(
+                                T.int64, leaf_off
+                            )
+                            slot = T.if_then_else(
+                                use_scratch,
+                                leaf_slot,
+                                block * page + T.truncmod(logical, page),
+                            )
+                        else:
+                            slot = block * page + T.truncmod(logical, page)
                     emit = valid & (T.truncmod(pos + 1, ratio) == 0)
                     if circular:
                         # Only a request's last ring-size rows take a ring slot: the
@@ -142,21 +192,93 @@ def builder_kernel(max_requests: int, page: int, ratio: int, circular: bool):
                     visible[t] = T.if_then_else(
                         valid, T.Cast(T.int32, T.truncdiv(pos + 1, ratio)), 0
                     )
+                    if use_tree:
+                        tree_self_logical[t] = T.if_then_else(
+                            is_leaf & emit, T.Cast(T.int32, logical), -1
+                        )
+                        tree_self_slot[t] = T.if_then_else(
+                            is_leaf & emit, T.Cast(T.int32, slot), -1
+                        )
+
+    if not use_tree:
+
+        @T.prim_func
+        def metadata_builder(
+            starts: T.Tensor((starts_len,), T.int32),
+            seq: T.Tensor((seq_len,), T.int32),
+            table: T.StridedTensor((table_rows, table_cols), (table_stride, 1), T.int32),
+            input_slots: T.Tensor((slot_rows,), T.int64),
+            out_starts: T.Tensor((max_requests + 1,), T.int32),
+            request_positions: T.Tensor((max_requests,), T.int64),
+            counts: T.Tensor((2,), T.int32),
+            positions: T.Tensor((cover,), T.int64),
+            reqs: T.Tensor((cover,), T.int32),
+            slots: T.Tensor((cover,), T.int64),
+            visible: T.Tensor((cover,), T.int32),
+            nr: T.int32,
+            nt: T.int32,
+        ):
+            _builder_body(
+                starts, seq, table, input_slots, out_starts, request_positions, counts,
+                positions, reqs, slots, visible, None, None, None, None, None, 0, nr, nt,
+            )
+
+        return metadata_builder
+
+    tree_tok_len = T.dynamic("tree_tok_len")
+
+    @T.prim_func
+    def metadata_builder(
+        starts: T.Tensor((starts_len,), T.int32),
+        seq: T.Tensor((seq_len,), T.int32),
+        table: T.StridedTensor((table_rows, table_cols), (table_stride, 1), T.int32),
+        input_slots: T.Tensor((slot_rows,), T.int64),
+        out_starts: T.Tensor((max_requests + 1,), T.int32),
+        request_positions: T.Tensor((max_requests,), T.int64),
+        counts: T.Tensor((2,), T.int32),
+        positions: T.Tensor((cover,), T.int64),
+        reqs: T.Tensor((cover,), T.int32),
+        slots: T.Tensor((cover,), T.int64),
+        visible: T.Tensor((cover,), T.int32),
+        tree_depth: T.Tensor((tree_tok_len,), T.int32),
+        tree_is_leaf: T.Tensor((tree_tok_len,), T.uint8),
+        tree_leaf_slot_id: T.Tensor((tree_tok_len,), T.int32),
+        tree_self_logical: T.Tensor((tree_tok_len,), T.int32),
+        tree_self_slot: T.Tensor((tree_tok_len,), T.int32),
+        tree_scratch_page: T.int32,
+        nr: T.int32,
+        nt: T.int32,
+    ):
+        _builder_body(
+            starts, seq, table, input_slots, out_starts, request_positions, counts,
+            positions, reqs, slots, visible, tree_depth, tree_is_leaf,
+            tree_leaf_slot_id, tree_self_logical, tree_self_slot,
+            tree_scratch_page, nr, nt,
+        )
 
     return metadata_builder
 
 
 def _window_macro(
-    page, window, width, draft, replay, threads, per_thread, *, pad: bool = False,
+    page,
+    window,
+    width,
+    draft,
+    replay,
+    threads,
+    per_thread,
+    *,
+    pad: bool = False,
     draft_block: int = 0,
-):  # fmt: skip
+    has_self_slots: bool = False,
+):
     """One row's sliding-window metadata (``chunk``), for a block of ``threads``
     threads."""
 
     @T.macro
     def window_row(
         row, tx, info, positions, reqs, table, swa, lengths, top_lengths, visible,
-        starts, request_positions, replay_start, is_padding, offset,
+        starts, request_positions, replay_start, is_padding, self_slots, offset,
     ):  # fmt: skip
         req = reqs[offset + row]
         pos = positions[offset + row]
@@ -207,9 +329,18 @@ def _window_macro(
                     T.int64(-1),
                 )
                 physical = page_id * page + T.truncmod(logical, page)
+                if has_self_slots and not draft:
+                    ss = self_slots[offset + row]
+                    slot_val = T.if_then_else(
+                        (col == info[1] - 1) & (ss >= 0),
+                        ss,
+                        T.Cast(T.int32, physical),
+                    )
+                else:
+                    slot_val = T.Cast(T.int32, physical)
                 swa[row, col] = T.if_then_else(
                     (page_id > 0) & (logical >= 0) & (col < info[1]),
-                    T.Cast(T.int32, physical),
+                    slot_val,
                     -1,
                 )
         if tx == 0:
@@ -234,9 +365,15 @@ def _threads(width: int) -> tuple[int, int]:
 
 @tilelang.jit(pass_configs=_PASS)
 def chunk_kernel(
-    page: int, window: int, width: int, draft: bool, replay: bool, pad: bool = False,
+    page: int,
+    window: int,
+    width: int,
+    draft: bool,
+    replay: bool,
+    pad: bool = False,
     draft_block: int = 0,
-):  # fmt: skip
+    has_self_slots: bool = False,
+):
     rows = T.dynamic("rows")
     src_rows = T.dynamic("src_rows")
     table_rows = T.dynamic("table_rows")
@@ -248,9 +385,46 @@ def chunk_kernel(
     pad_len = T.dynamic("pad_len")
     threads, per_thread = _threads(width)
     window_row = _window_macro(
-        page, window, width, draft, replay, threads, per_thread, pad=pad,
+        page,
+        window,
+        width,
+        draft,
+        replay,
+        threads,
+        per_thread,
+        pad=pad,
         draft_block=draft_block,
-    )  # fmt: skip
+        has_self_slots=has_self_slots,
+    )
+
+    if not pad and has_self_slots:
+        ss_len = T.dynamic("ss_len")
+
+        @T.prim_func
+        def metadata_chunk(
+            positions: T.Tensor((src_rows,), T.int64),
+            reqs: T.Tensor((src_rows,), T.int32),
+            table: T.StridedTensor((table_rows, table_cols), (table_stride, 1), T.int32),
+            swa: T.Tensor((rows, width), T.int32),
+            lengths: T.Tensor((rows,), T.int32),
+            top_lengths: T.Tensor((rows,), T.int32),
+            visible: T.Tensor((src_rows,), T.int32),
+            starts: T.Tensor((starts_len,), T.int32),
+            request_positions: T.Tensor((req_count,), T.int64),
+            replay_start: T.Tensor((replay_len,), T.int64),
+            self_slots: T.Tensor((ss_len,), T.int32),
+            offset: T.int32,
+        ):
+            with T.Kernel(rows, threads=threads) as row:
+                pdl.chain()
+                tx = T.get_thread_binding()
+                info = T.alloc_local((2,), T.int64)  # window start, clamped length
+                window_row(
+                    row, tx, info, positions, reqs, table, swa, lengths, top_lengths,
+                    visible, starts, request_positions, replay_start, None, self_slots, offset,
+                )  # fmt: skip
+
+        return metadata_chunk
 
     if not pad:
 
@@ -274,10 +448,40 @@ def chunk_kernel(
                 info = T.alloc_local((2,), T.int64)  # window start, clamped length
                 window_row(
                     row, tx, info, positions, reqs, table, swa, lengths, top_lengths,
-                    visible, starts, request_positions, replay_start, None, offset,
+                    visible, starts, request_positions, replay_start, None, None, offset,
                 )  # fmt: skip
 
         return metadata_chunk
+
+    if not has_self_slots:
+
+        @T.prim_func
+        def metadata_chunk(
+            positions: T.Tensor((src_rows,), T.int64),
+            reqs: T.Tensor((src_rows,), T.int32),
+            table: T.StridedTensor((table_rows, table_cols), (table_stride, 1), T.int32),
+            swa: T.Tensor((rows, width), T.int32),
+            lengths: T.Tensor((rows,), T.int32),
+            top_lengths: T.Tensor((rows,), T.int32),
+            visible: T.Tensor((src_rows,), T.int32),
+            starts: T.Tensor((starts_len,), T.int32),
+            request_positions: T.Tensor((req_count,), T.int64),
+            replay_start: T.Tensor((replay_len,), T.int64),
+            is_padding: T.Tensor((pad_len,), T.uint8),
+            offset: T.int32,
+        ):
+            with T.Kernel(rows, threads=threads) as row:
+                pdl.chain()
+                tx = T.get_thread_binding()
+                info = T.alloc_local((2,), T.int64)  # window start, clamped length
+                window_row(
+                    row, tx, info, positions, reqs, table, swa, lengths, top_lengths,
+                    visible, starts, request_positions, replay_start, is_padding, None, offset,
+                )  # fmt: skip
+
+        return metadata_chunk
+
+    ss_len = T.dynamic("ss_len")
 
     @T.prim_func
     def metadata_chunk(
@@ -292,6 +496,7 @@ def chunk_kernel(
         request_positions: T.Tensor((req_count,), T.int64),
         replay_start: T.Tensor((replay_len,), T.int64),
         is_padding: T.Tensor((pad_len,), T.uint8),
+        self_slots: T.Tensor((ss_len,), T.int32),
         offset: T.int32,
     ):
         with T.Kernel(rows, threads=threads) as row:
@@ -300,7 +505,7 @@ def chunk_kernel(
             info = T.alloc_local((2,), T.int64)  # window start, clamped length
             window_row(
                 row, tx, info, positions, reqs, table, swa, lengths, top_lengths,
-                visible, starts, request_positions, replay_start, is_padding, offset,
+                visible, starts, request_positions, replay_start, is_padding, self_slots, offset,
             )  # fmt: skip
 
     return metadata_chunk
@@ -316,6 +521,7 @@ def decode_metadata_kernel(
     main_width: int,
     main_page: int,
     pad: bool = False,
+    has_self_slots: bool = False,
 ):
     """``chunk`` and ``pages`` of the main cache in one launch, a block for each part
     of each row: the window metadata and the main page table (block 0 and holes as
@@ -335,7 +541,15 @@ def decode_metadata_kernel(
     pad_len = T.dynamic("pad_len")
     threads, per_thread = _threads(width)
     window_row = _window_macro(
-        page, window, width, draft, replay, threads, per_thread, pad=pad
+        page,
+        window,
+        width,
+        draft,
+        replay,
+        threads,
+        per_thread,
+        pad=pad,
+        has_self_slots=has_self_slots,
     )
     groups = (main_width + _GROUP * threads - 1) // (_GROUP * threads)
 
@@ -343,7 +557,7 @@ def decode_metadata_kernel(
     def decode_row(
         row, part, positions, reqs, table, swa, lengths, top_lengths, visible,
         starts, request_positions, replay_start, main_reqs, main_table,
-        main_pages, is_padding, offset, main_read_width,
+        main_pages, is_padding, self_slots, offset, main_read_width,
     ):  # fmt: skip
         tx = T.get_thread_binding()
         info = T.alloc_local((2,), T.int64)  # window start, clamped length
@@ -352,7 +566,7 @@ def decode_metadata_kernel(
         if part == 0:
             window_row(
                 row, tx, info, positions, reqs, table, swa, lengths, top_lengths,
-                visible, starts, request_positions, replay_start, is_padding, offset,
+                visible, starts, request_positions, replay_start, is_padding, self_slots, offset,
             )  # fmt: skip
         else:
             req = main_reqs[offset + row]
@@ -382,6 +596,38 @@ def decode_metadata_kernel(
                                 -1,
                             )
 
+    if not pad and has_self_slots:
+        ss_len = T.dynamic("ss_len")
+
+        @T.prim_func
+        def metadata_decode(
+            positions: T.Tensor((src_rows,), T.int64),
+            reqs: T.Tensor((src_rows,), T.int32),
+            table: T.StridedTensor((table_rows, table_cols), (table_stride, 1), T.int32),
+            swa: T.Tensor((rows, width), T.int32),
+            lengths: T.Tensor((rows,), T.int32),
+            top_lengths: T.Tensor((rows,), T.int32),
+            visible: T.Tensor((src_rows,), T.int32),
+            starts: T.Tensor((starts_len,), T.int32),
+            request_positions: T.Tensor((req_count,), T.int64),
+            replay_start: T.Tensor((replay_len,), T.int64),
+            main_reqs: T.Tensor((main_src_rows,), T.int32),
+            main_table: T.StridedTensor((main_rows, main_cols), (main_stride, 1), T.int32),
+            main_pages: T.Tensor((rows, main_width), T.int32),
+            self_slots: T.Tensor((ss_len,), T.int32),
+            offset: T.int32,
+            main_read_width: T.int32,
+        ):
+            with T.Kernel(rows, 2, threads=threads) as (row, part):
+                pdl.chain()
+                decode_row(
+                    row, part, positions, reqs, table, swa, lengths, top_lengths,
+                    visible, starts, request_positions, replay_start, main_reqs,
+                    main_table, main_pages, None, self_slots, offset, main_read_width,
+                )  # fmt: skip
+
+        return metadata_decode
+
     if not pad:
 
         @T.prim_func
@@ -407,13 +653,45 @@ def decode_metadata_kernel(
                 decode_row(
                     row, part, positions, reqs, table, swa, lengths, top_lengths,
                     visible, starts, request_positions, replay_start, main_reqs,
-                    main_table, main_pages, None, offset, main_read_width,
+                    main_table, main_pages, None, None, offset, main_read_width,
                 )  # fmt: skip
 
         return metadata_decode
 
+    if not has_self_slots:
+        @T.prim_func
+        def metadata_decode(
+            positions: T.Tensor((src_rows,), T.int64),
+            reqs: T.Tensor((src_rows,), T.int32),
+            table: T.StridedTensor((table_rows, table_cols), (table_stride, 1), T.int32),
+            swa: T.Tensor((rows, width), T.int32),
+            lengths: T.Tensor((rows,), T.int32),
+            top_lengths: T.Tensor((rows,), T.int32),
+            visible: T.Tensor((src_rows,), T.int32),
+            starts: T.Tensor((starts_len,), T.int32),
+            request_positions: T.Tensor((req_count,), T.int64),
+            replay_start: T.Tensor((replay_len,), T.int64),
+            main_reqs: T.Tensor((main_src_rows,), T.int32),
+            main_table: T.StridedTensor((main_rows, main_cols), (main_stride, 1), T.int32),
+            main_pages: T.Tensor((rows, main_width), T.int32),
+            is_padding: T.Tensor((pad_len,), T.uint8),
+            offset: T.int32,
+            main_read_width: T.int32,
+        ):
+            with T.Kernel(rows, 2, threads=threads) as (row, part):
+                pdl.chain()
+                decode_row(
+                    row, part, positions, reqs, table, swa, lengths, top_lengths,
+                    visible, starts, request_positions, replay_start, main_reqs,
+                    main_table, main_pages, is_padding, None, offset, main_read_width,
+                )  # fmt: skip
+
+        return metadata_decode
+
+    ss_len = T.dynamic("ss_len")
+
     @T.prim_func
-    def metadata_decode(
+    def metadata_decode_tree(
         positions: T.Tensor((src_rows,), T.int64),
         reqs: T.Tensor((src_rows,), T.int32),
         table: T.StridedTensor((table_rows, table_cols), (table_stride, 1), T.int32),
@@ -428,6 +706,7 @@ def decode_metadata_kernel(
         main_table: T.StridedTensor((main_rows, main_cols), (main_stride, 1), T.int32),
         main_pages: T.Tensor((rows, main_width), T.int32),
         is_padding: T.Tensor((pad_len,), T.uint8),
+        self_slots: T.Tensor((ss_len,), T.int32),
         offset: T.int32,
         main_read_width: T.int32,
     ):
@@ -436,10 +715,10 @@ def decode_metadata_kernel(
             decode_row(
                 row, part, positions, reqs, table, swa, lengths, top_lengths,
                 visible, starts, request_positions, replay_start, main_reqs,
-                main_table, main_pages, is_padding, offset, main_read_width,
+                main_table, main_pages, is_padding, self_slots, offset, main_read_width,
             )  # fmt: skip
 
-    return metadata_decode
+    return metadata_decode_tree
 
 
 @tilelang.jit(pass_configs=_PASS)
@@ -496,15 +775,36 @@ def pages_kernel(width: int, page: int):
 def builder(
     starts, seq, table, input_slots, out_starts, request_positions, counts, positions,
     reqs, slots, visible, nr: int, nt: int, *, page: int, ratio: int, circular: bool,
+    tree_depth=None, tree_is_leaf=None, tree_leaf_slot_id=None,
+    tree_self_logical=None, tree_self_slot=None,
+    tree_scratch_page: int = -1,
 ) -> None:  # fmt: skip
     """``requests`` then ``tokens`` (module docstring), one launch: the request
     starts, positions and counts, and the token rows of the first
     ``max(1, ceil(nt / 128))`` blocks."""
     cover = min(positions.shape[0], max(1, -(-nt // _BLOCK)) * _BLOCK)
-    builder_kernel(request_positions.shape[0], page, ratio, circular)(
-        starts, seq, table, input_slots, out_starts, request_positions, counts,
-        positions[:cover], reqs[:cover], slots[:cover], visible[:cover], nr, nt,
-    )  # fmt: skip
+    use_tree = (
+        tree_depth is not None
+        and tree_is_leaf is not None
+        and tree_leaf_slot_id is not None
+        and tree_self_logical is not None
+        and tree_self_slot is not None
+    )
+    if use_tree:
+        builder_kernel(
+            request_positions.shape[0], page, ratio, circular, use_tree=True
+        )(
+            starts, seq, table, input_slots, out_starts, request_positions, counts,
+            positions[:cover], reqs[:cover], slots[:cover], visible[:cover],
+            tree_depth, tree_is_leaf, tree_leaf_slot_id,
+            tree_self_logical, tree_self_slot,
+            int(tree_scratch_page), nr, nt,
+        )  # fmt: skip
+    else:
+        builder_kernel(request_positions.shape[0], page, ratio, circular)(
+            starts, seq, table, input_slots, out_starts, request_positions, counts,
+            positions[:cover], reqs[:cover], slots[:cover], visible[:cover], nr, nt,
+        )  # fmt: skip
 
 
 @tilelang.jit(pass_configs=_PASS)
@@ -539,7 +839,7 @@ def mask_lengths(lengths, is_padding, rows: int, out=None):
 def chunk(
     positions, reqs, table, swa, lengths, top_lengths, visible, starts,
     request_positions, offset: int, rows: int, *, page: int, window: int,
-    draft: bool, replay_start=None, is_padding=None, draft_block: int = 0,
+    draft: bool, replay_start=None, is_padding=None, draft_block: int = 0, self_slots=None,
 ) -> None:  # fmt: skip
     """Window metadata for ``rows`` rows from source row ``offset``. With
     ``draft_block``, a request's first ``draft_block`` draft rows do not see the
@@ -547,8 +847,11 @@ def chunk(
     width = swa.shape[1]
     replay = replay_start is not None
     pad = is_padding is not None
+    has_ss = self_slots is not None and not draft
     extra = (is_padding.view(torch.uint8),) if pad else ()
-    chunk_kernel(page, window, width, draft, replay, pad, draft_block)(
+    if has_ss:
+        extra = (*extra, self_slots)
+    chunk_kernel(page, window, width, draft, replay, pad, draft_block, has_ss)(
         positions, reqs, table, swa[:rows], lengths[:rows], top_lengths[:rows],
         visible, starts, request_positions,
         replay_start if replay_start is not None else request_positions,
@@ -560,7 +863,7 @@ def decode_metadata(
     positions, reqs, table, swa, lengths, top_lengths, visible, starts,
     request_positions, main_reqs, main_table, main_pages, offset: int, rows: int,
     main_read_width: int, *, page: int, window: int, draft: bool, main_page: int,
-    replay_start=None, is_padding=None,
+    replay_start=None, is_padding=None, self_slots=None,
 ) -> None:  # fmt: skip
     """``chunk`` then ``pages`` of the main cache for ``rows`` rows, one launch; a row's
     main page table covers the pages of its ``visible`` entries, ``main_page`` a page
@@ -568,9 +871,12 @@ def decode_metadata(
     width, main_width = swa.shape[1], main_pages.shape[1]
     replay = replay_start is not None
     pad = is_padding is not None
+    has_ss = self_slots is not None and not draft
     extra = (is_padding.view(torch.uint8),) if pad else ()
+    if has_ss:
+        extra = (*extra, self_slots)
     decode_metadata_kernel(
-        page, window, width, draft, replay, main_width, main_page, pad
+        page, window, width, draft, replay, main_width, main_page, pad, has_ss
     )(
         positions, reqs, table, swa[:rows], lengths[:rows], top_lengths[:rows],
         visible, starts, request_positions,

@@ -109,6 +109,7 @@ def compress_kernel(
     write_kv: bool = False,
     kv_page_size: int = 64,
     rope_dim: int = 64,
+    use_tree: bool = False,
 ):
     """Rows ``[0, rows)`` of the step: latents, emitted flags and slots (zero, false
     and -1 past the live tokens), at ratio 2 the live tokens' ring saves, and with
@@ -151,6 +152,8 @@ def compress_kernel(
         cos_sin,
         kv_cache,
         kv_words,
+        tree_parent=None,
+        tree_positions=None,
     ):
         with T.Kernel(T.ceildiv(rows, warps), threads=warps * 32) as bx:
             if write_kv:
@@ -210,7 +213,10 @@ def compress_kernel(
                             & (start_pos >= 0)
                         ):
                             info[1] = first
-                            info[2] = start_pos + (token - first)
+                            if use_tree:
+                                info[2] = tree_positions[token]
+                            else:
+                                info[2] = start_pos + (token - first)
                             info[3] = T.int64(1)
             pdl.chain()
             if token < rows:
@@ -246,12 +252,21 @@ def compress_kernel(
                                 for i in T.vectorized(_VEC):
                                     g0[i] = pending_gates[sid, col + i]
                             else:
-                                for i in T.vectorized(_VEC):
-                                    v0[i] = T.Cast(
-                                        T.float32, values[token - 1, col + i]
-                                    )
-                                for i in T.vectorized(_VEC):
-                                    g0[i] = gates[token - 1, col + i]
+                                if use_tree:
+                                    p_idx = T.max(tree_parent[token], 0)
+                                    for i in T.vectorized(_VEC):
+                                        v0[i] = T.Cast(
+                                            T.float32, values[p_idx, col + i]
+                                        )
+                                    for i in T.vectorized(_VEC):
+                                        g0[i] = gates[p_idx, col + i]
+                                else:
+                                    for i in T.vectorized(_VEC):
+                                        v0[i] = T.Cast(
+                                            T.float32, values[token - 1, col + i]
+                                        )
+                                    for i in T.vectorized(_VEC):
+                                        g0[i] = gates[token - 1, col + i]
                     for i in T.unroll(_VEC):
                         if valid:
                             if ratio == 2:
@@ -354,7 +369,7 @@ def compress_kernel(
                     emitted[token] = valid
                     emitted_slots[token] = kv_slot
 
-    if write_kv:
+    if write_kv and not use_tree:
 
         @T.prim_func
         def compress(
@@ -408,8 +423,112 @@ def compress_kernel(
 
         return compress
 
+    if write_kv and use_tree:
+
+        @T.prim_func
+        def compress_tree(
+            values: T.Tensor((rows, DIM), value_dtype),
+            gates: T.Tensor((gate_rows, DIM), T.float32),
+            weight: T.Tensor((DIM,), T.float32),
+            starts: T.Tensor((max_requests + 1,), T.int32),
+            positions: T.Tensor((max_requests,), T.int64),
+            state_ids: T.Tensor((max_requests,), T.int64),
+            slots: T.Tensor((rows,), T.int64),
+            state_slots: T.Tensor((rows,), T.int64),
+            counts: T.Tensor((2,), T.int32),
+            pending_values: T.Tensor((max_requests, DIM), T.float32),
+            pending_gates: T.Tensor((max_requests, DIM), T.float32),
+            tags: T.Tensor((max_requests,), T.int64),
+            pool: T.StridedTensor((blocks, width), (pool_stride, 1), T.float32),
+            out: T.Tensor((rows, DIM), T.bfloat16),
+            emitted: T.Tensor((rows,), T.bool),
+            emitted_slots: T.Tensor((rows,), T.int64),
+            token_positions: T.Tensor((rows,), T.int64),
+            cos_sin: T.Tensor((positions_max, rope_dim), T.float32),
+            kv_cache: T.StridedTensor(
+                (kv_pages, kv_page_bytes), (kv_page_stride, 1), T.uint8
+            ),
+            kv_words: T.StridedTensor(
+                (kv_pages, kv_page_words), (kv_word_stride, 1), T.uint16
+            ),
+            tree_parent: T.Tensor((rows,), T.int32),
+            tree_positions: T.Tensor((rows,), T.int64),
+        ):
+            body(
+                values,
+                gates,
+                weight,
+                starts,
+                positions,
+                state_ids,
+                slots,
+                state_slots,
+                counts,
+                pending_values,
+                pending_gates,
+                tags,
+                pool,
+                out,
+                emitted,
+                emitted_slots,
+                token_positions,
+                cos_sin,
+                kv_cache,
+                kv_words,
+                tree_parent,
+                tree_positions,
+            )
+
+        return compress_tree
+
+    if not use_tree:
+
+        @T.prim_func
+        def compress(
+            values: T.Tensor((rows, DIM), value_dtype),
+            gates: T.Tensor((gate_rows, DIM), T.float32),
+            weight: T.Tensor((DIM,), T.float32),
+            starts: T.Tensor((max_requests + 1,), T.int32),
+            positions: T.Tensor((max_requests,), T.int64),
+            state_ids: T.Tensor((max_requests,), T.int64),
+            slots: T.Tensor((rows,), T.int64),
+            state_slots: T.Tensor((rows,), T.int64),
+            counts: T.Tensor((2,), T.int32),
+            pending_values: T.Tensor((max_requests, DIM), T.float32),
+            pending_gates: T.Tensor((max_requests, DIM), T.float32),
+            tags: T.Tensor((max_requests,), T.int64),
+            pool: T.StridedTensor((blocks, width), (pool_stride, 1), T.float32),
+            out: T.Tensor((rows, DIM), T.bfloat16),
+            emitted: T.Tensor((rows,), T.bool),
+            emitted_slots: T.Tensor((rows,), T.int64),
+        ):
+            body(
+            values,
+            gates,
+            weight,
+            starts,
+            positions,
+            state_ids,
+            slots,
+            state_slots,
+            counts,
+            pending_values,
+            pending_gates,
+            tags,
+            pool,
+            out,
+            emitted,
+            emitted_slots,
+            None,
+            None,
+            None,
+            None,
+            )
+
+        return compress
+
     @T.prim_func
-    def compress(
+    def compress_tree(
         values: T.Tensor((rows, DIM), value_dtype),
         gates: T.Tensor((gate_rows, DIM), T.float32),
         weight: T.Tensor((DIM,), T.float32),
@@ -426,6 +545,8 @@ def compress_kernel(
         out: T.Tensor((rows, DIM), T.bfloat16),
         emitted: T.Tensor((rows,), T.bool),
         emitted_slots: T.Tensor((rows,), T.int64),
+        tree_parent: T.Tensor((rows,), T.int32),
+        tree_positions: T.Tensor((rows,), T.int64),
     ):
         body(
             values,
@@ -448,9 +569,11 @@ def compress_kernel(
             None,
             None,
             None,
+            tree_parent,
+            tree_positions,
         )
 
-    return compress
+    return compress_tree
 
 
 def gather_partial_state(
@@ -470,6 +593,7 @@ def compress(
     out, emitted, emitted_slots, *, pending_values=None, pending_gates=None,
     tags=None, pool=None, state_slots=None, page=1,
     kv_cache=None, token_positions=None, cos_sin=None, kv_page_size=64,
+    tree_parent=None, tree_positions=None,
 ):  # fmt: skip
     """Rows ``[0, rows)`` of one compression call (``out``, ``emitted`` and
     ``emitted_slots`` keep their contents past them). When ``kv_cache``,
@@ -484,6 +608,8 @@ def compress(
         tags, state_slots = state_ids, slots
     else:
         gates = gates[:rows]
+    use_tree = tree_parent is not None and tree_positions is not None
+    tree_extra = (tree_parent[:rows], tree_positions[:rows]) if use_tree else ()
     if kv_cache is not None and token_positions is not None and cos_sin is not None:
         pages = kv_cache.view(torch.uint8)
         if pages.dim() > 2:
@@ -495,6 +621,7 @@ def compress(
             write_kv=True,
             kv_page_size=kv_page_size,
             rope_dim=cos_sin.shape[1],
+            use_tree=use_tree,
         )(
             values[:rows],
             gates,
@@ -516,12 +643,13 @@ def compress(
             cos_sin,
             pages,
             pages.view(torch.uint16),
+            *tree_extra,
         )
         return out[:rows], emitted_slots[:rows]
-    compress_kernel(ratio, max_requests, page)(
+    compress_kernel(ratio, max_requests, page, use_tree=use_tree)(
         values[:rows], gates, weight, starts, positions, state_ids, slots[:rows],
         state_slots[:rows], counts, pending_values, pending_gates, tags, pool,
-        out[:rows], emitted[:rows], emitted_slots[:rows],
+        out[:rows], emitted[:rows], emitted_slots[:rows], *tree_extra,
     )  # fmt: skip
     return out[:rows], emitted_slots[:rows]
 

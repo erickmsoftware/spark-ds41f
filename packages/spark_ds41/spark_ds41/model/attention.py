@@ -1099,6 +1099,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     self.is_draft,
                     replay,
                 )
+                from spark_ds41.spec_decode.top2_tree import TreeDecodeConfig
+
+                tree_on = (not self.is_draft) and TreeDecodeConfig.from_env().enabled
+                draft_block = getattr(self, "_draft_block", 0)
                 if self.compress_ratio:
                     calls.append(
                         prepare.call(
@@ -1109,15 +1113,36 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                             pad,
                         )
                     )
+                    if tree_on:
+                        calls.append(
+                            prepare.call(
+                                tl_metadata.decode_metadata_kernel,
+                                *args,
+                                self._main_width,
+                                self._main_page,
+                                pad,
+                                has_self_slots=True,
+                            )
+                        )
                 else:
                     calls.append(
                         prepare.call(
                             tl_metadata.chunk_kernel,
                             *args,
                             pad,
-                            getattr(self, "_draft_block", 0),
+                            draft_block,
                         )
                     )
+                    if tree_on:
+                        calls.append(
+                            prepare.call(
+                                tl_metadata.chunk_kernel,
+                                *args,
+                                pad,
+                                draft_block,
+                                has_self_slots=True,
+                            )
+                        )
         if self.indexer is not None and not self.is_draft and not self.is_ced_decoder:
             calls.append(prepare.call(tl_metadata.mask_lengths_kernel))
         # forward_mqa: the page tables of the index chunks, full or short.
@@ -3023,6 +3048,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                             candidate_indices=source._candidates[row:row_end],
                             candidate_lengths=source._candidate_lens[row:row_end],
                         )
+                    tree_idx_args = {}
+                    if (
+                        index_mode == "decode"
+                        and not getattr(self, "is_draft", False)
+                        and getattr(im, "tree_self_logical", None) is not None
+                        and getattr(im, "tree_self_slot", None) is not None
+                    ):
+                        tree_idx_args = dict(
+                            tree_self_logical=im.tree_self_logical[row:row_end],
+                            tree_self_k_slot=im.tree_self_slot[row:row_end],
+                        )
                     issue_pending_aux()
                     self._index_chunk(
                         index_mode,
@@ -3035,6 +3071,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                         score_width=score_width,
                         output_indices=selected[offset:end],
                         **candidate_args,
+                        **tree_idx_args,
                     )
 
             if split is None:
@@ -3317,6 +3354,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 indexed_lengths=top_lengths[:local_real],
                 indexed_page_table=metadata_buffers[3][:local_real],
             )
+            if (
+                not sp_full
+                and mode == "decode"
+                and not getattr(self, "is_draft", False)
+                and getattr(main, "tree_self_logical", None) is not None
+                and getattr(main, "tree_self_slot", None) is not None
+            ):
+                kwargs["tree_self_logical"] = main.tree_self_logical[
+                    local_start : local_start + local_real
+                ]
+                kwargs["tree_self_idx_slot"] = main.tree_self_slot[
+                    local_start : local_start + local_real
+                ]
         # Keep the borrowed arena, not aliases of the transient query storage.
         retain_cuda_graph_capture_resource(arena)
         attend_kw = {"sp_full_heads": True} if sp_full else {}
@@ -3497,6 +3547,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                         candidate_indices=source._candidates[row:row_end],
                         candidate_lengths=source._candidate_lens[row:row_end],
                     )
+                tree_idx_args = {}
+                if (
+                    index_mode == "decode"
+                    and not getattr(self, "is_draft", False)
+                    and getattr(im, "tree_self_logical", None) is not None
+                    and getattr(im, "tree_self_slot", None) is not None
+                ):
+                    tree_idx_args = dict(
+                        tree_self_logical=im.tree_self_logical[row:row_end],
+                        tree_self_k_slot=im.tree_self_slot[row:row_end],
+                    )
                 issue_pending_aux()
                 self._index_chunk(
                     index_mode,
@@ -3509,6 +3570,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     score_width=score_width,
                     output_indices=selected[offset:end],
                     **candidate_args,
+                    **tree_idx_args,
                 )
 
         if split is None:
@@ -3698,6 +3760,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     indexed_lengths=top_lengths[lo:dec_hi],
                     indexed_page_table=dec_meta[3][lo:dec_hi],
                 )
+                if (
+                    not getattr(self, "is_draft", False)
+                    and getattr(main, "tree_self_logical", None) is not None
+                    and getattr(main, "tree_self_slot", None) is not None
+                ):
+                    kwargs["tree_self_logical"] = main.tree_self_logical[lo:dec_hi]
+                    kwargs["tree_self_idx_slot"] = main.tree_self_slot[lo:dec_hi]
             self._attend(
                 "decode",
                 q_tile[:dec_end],
@@ -4372,6 +4441,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     indexed_lengths=top_lengths[:decode_rows],
                     indexed_page_table=dec_meta[3][:decode_rows],
                 )
+                if (
+                    not getattr(self, "is_draft", False)
+                    and getattr(main, "tree_self_logical", None) is not None
+                    and getattr(main, "tree_self_slot", None) is not None
+                ):
+                    kwargs["tree_self_logical"] = main.tree_self_logical[:decode_rows]
+                    kwargs["tree_self_idx_slot"] = main.tree_self_slot[:decode_rows]
             self._attend(
                 "decode",
                 q[:decode_rows],
@@ -4455,6 +4531,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     indexed_lengths=top_lengths[lo:hi],
                     indexed_page_table=metadata[3][lo:hi],
                 )
+                if (
+                    mode == "decode"
+                    and not getattr(self, "is_draft", False)
+                    and getattr(main, "tree_self_logical", None) is not None
+                    and getattr(main, "tree_self_slot", None) is not None
+                ):
+                    kwargs["tree_self_logical"] = main.tree_self_logical[lo:hi]
+                    kwargs["tree_self_idx_slot"] = main.tree_self_slot[lo:hi]
             self._attend(
                 mode,
                 q[lo:hi],
@@ -4575,6 +4659,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             swa.query_start_loc,
             swa.request_positions,
         )
+        tree_swa = (
+            getattr(swa, "tree_self_slot", None)
+            if not getattr(self, "is_draft", False)
+            else None
+        )
+        tree_kw = {"self_slots": tree_swa} if tree_swa is not None else {}
         if main is None:
             tl_metadata.chunk(
                 *common,
@@ -4583,6 +4673,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 is_padding=is_padding,
                 draft_block=getattr(self, "_draft_block", 0),
                 **window,
+                **tree_kw,
             )
         else:
             # The window metadata and the main page table in one launch.
@@ -4597,6 +4688,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 main_page=self._main_page,
                 is_padding=is_padding,
                 **window,
+                **tree_kw,
             )
 
     def _trim_padded_groups(self) -> None:

@@ -264,7 +264,8 @@ def _decode_score_max_ctas(width: int) -> int:
     return 144
 
 
-def _score_call(width, page_size, candidates):
+def _score_call(width, page_size, candidates, *, use_tree: bool = False):
+    extra = {"use_tree": True} if use_tree else {}
     if candidates:
         return prepare.call(
             indexer_score_v41,
@@ -272,6 +273,7 @@ def _score_call(width, page_size, candidates):
             page_size,
             True,
             max_ctas=_PREFILL_CAND_MAX_CTAS,
+            **extra,
         )
     return prepare.call(
         indexer_score_v41,
@@ -279,6 +281,7 @@ def _score_call(width, page_size, candidates):
         page_size,
         False,
         row_group=_PREFILL_SCORE_ROW_GROUP,
+        **extra,
     )
 
 
@@ -288,7 +291,9 @@ def _score_decode_call(
     candidates=False,
     *,
     row_group: int = _DECODE_SCORE_ROW_GROUP,
+    use_tree: bool = False,
 ):
+    extra = {"use_tree": True} if use_tree else {}
     if candidates:
         return prepare.call(
             indexer_score_v41,
@@ -296,6 +301,7 @@ def _score_decode_call(
             page_size,
             True,
             max_ctas=_DECODE_CAND_MAX_CTAS,
+            **extra,
         )
     return prepare.call(
         indexer_score_v41,
@@ -304,6 +310,7 @@ def _score_decode_call(
         False,
         max_ctas=_decode_score_max_ctas(width),
         row_group=row_group,
+        **extra,
     )
 
 
@@ -503,6 +510,143 @@ __device__ __forceinline__ void __tl_load_k_shared_candidates(
         uint sval = 0;
         if (page >= 0 && page < pool_pages) {
             sval = KScale[(int64_t)page * scale_stride + scale_word0 + (pos % page_size)];
+        }
+        reinterpret_cast<uint*>(SFK_shared)[tx] = sval;
+    }
+    __syncthreads();
+}
+
+
+__device__ __forceinline__ void __tl_load_k_shared_dense_tree(
+    const void* __restrict__ KPool,
+    const uint* __restrict__ KScale,
+    const int* __restrict__ PageTable,
+    void* __restrict__ K_shared,
+    void* __restrict__ SFK_shared,
+    int row,
+    int p0,
+    int extent,
+    int page_size,
+    int table_width,
+    int pool_pages,
+    int pool_stride,
+    int scale_stride,
+    int scale_word0,
+    int self_logical,
+    int self_k_slot
+) {
+    int tx = threadIdx.x;
+    int logical_page = min(p0 / page_size, table_width - 1);
+    int raw_page = (table_width >= 1) ? PageTable[(int64_t)row * table_width + logical_page] : 0;
+    int base_page = min(max(raw_page, 0), pool_pages - 1);
+    uint4* k_smem = reinterpret_cast<uint4*>(K_shared);
+
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        int p = half * 32 + (tx >> 2);
+        int c = tx & 3;
+        int pos = p0 + p;
+        int page = base_page;
+        int off = pos % page_size;
+        if (self_logical >= 0 && self_k_slot >= 0 && pos == self_logical) {
+            page = self_k_slot / page_size;
+            off = self_k_slot % page_size;
+        }
+        uint4 val = make_uint4(0, 0, 0, 0);
+        if (pos < extent && page >= 0 && page < pool_pages) {
+            int64_t page_byte_base = ((int64_t)page * pool_stride) >> 1;
+            const uint4* gptr = reinterpret_cast<const uint4*>(
+                reinterpret_cast<const uint8_t*>(KPool) + page_byte_base + (off * 64) + c * 16
+            );
+            val = *gptr;
+        }
+        int smem_idx = p * 4 + (c ^ ((p >> 1) & 3));
+        k_smem[smem_idx] = val;
+    }
+    if (tx < 64) {
+        int pos = p0 + tx;
+        int page = base_page;
+        int off = pos % page_size;
+        if (self_logical >= 0 && self_k_slot >= 0 && pos == self_logical) {
+            page = self_k_slot / page_size;
+            off = self_k_slot % page_size;
+        }
+        uint sval = 0;
+        if (pos < extent && page >= 0 && page < pool_pages) {
+            sval = KScale[(int64_t)page * scale_stride + scale_word0 + off];
+        }
+        reinterpret_cast<uint*>(SFK_shared)[tx] = sval;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void __tl_load_k_shared_candidates_tree(
+    const void* __restrict__ KPool,
+    const uint* __restrict__ KScale,
+    const int* __restrict__ PageTable,
+    const int* __restrict__ Candidates,
+    void* __restrict__ K_shared,
+    void* __restrict__ SFK_shared,
+    int row,
+    int p0,
+    int extent,
+    int blocks,
+    int page_size,
+    int table_width,
+    int pool_pages,
+    int pool_stride,
+    int scale_stride,
+    int scale_word0,
+    int self_logical,
+    int self_k_slot
+) {
+    int tx = threadIdx.x;
+    bool whole = (p0 + 64 <= extent);
+    uint4* k_smem = reinterpret_cast<uint4*>(K_shared);
+
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        int p = half * 32 + (tx >> 2);
+        int c = tx & 3;
+        int j = p0 + p;
+        int blk = max(Candidates[(int64_t)row * blocks + (j >> 3)], 0);
+        int offset = (!whole && j >= extent) ? 0 : (j & 7);
+        int pos = (blk << 3) + offset;
+        int logical_page = min(pos / page_size, table_width - 1);
+        int raw_page = (table_width >= 1) ? PageTable[(int64_t)row * table_width + logical_page] : 0;
+        int page = min(max(raw_page, 0), pool_pages - 1);
+        int off = pos % page_size;
+        if (self_logical >= 0 && self_k_slot >= 0 && pos == self_logical) {
+            page = self_k_slot / page_size;
+            off = self_k_slot % page_size;
+        }
+        uint4 val = make_uint4(0, 0, 0, 0);
+        if (page >= 0 && page < pool_pages) {
+            int64_t page_byte_base = ((int64_t)page * pool_stride) >> 1;
+            const uint4* gptr = reinterpret_cast<const uint4*>(
+                reinterpret_cast<const uint8_t*>(KPool) + page_byte_base + (off * 64) + c * 16
+            );
+            val = *gptr;
+        }
+        int smem_idx = p * 4 + (c ^ ((p >> 1) & 3));
+        k_smem[smem_idx] = val;
+    }
+    if (tx < 64) {
+        int j = p0 + tx;
+        int blk = max(Candidates[(int64_t)row * blocks + (j >> 3)], 0);
+        int offset = (!whole && j >= extent) ? 0 : (j & 7);
+        int pos = (blk << 3) + offset;
+        int logical_page = min(pos / page_size, table_width - 1);
+        int raw_page = (table_width >= 1) ? PageTable[(int64_t)row * table_width + logical_page] : 0;
+        int page = min(max(raw_page, 0), pool_pages - 1);
+        int off = pos % page_size;
+        if (self_logical >= 0 && self_k_slot >= 0 && pos == self_logical) {
+            page = self_k_slot / page_size;
+            off = self_k_slot % page_size;
+        }
+        uint sval = 0;
+        if (page >= 0 && page < pool_pages) {
+            sval = KScale[(int64_t)page * scale_stride + scale_word0 + off];
         }
         reinterpret_cast<uint*>(SFK_shared)[tx] = sval;
     }
@@ -974,6 +1118,413 @@ __device__ __forceinline__ void __tl_score_rows_dense_fast(
     }
 }
 
+template <int R>
+__device__ __forceinline__ void __tl_score_rows_dense_fast_tree(
+    const fp4_e2_t* __restrict__ Q,
+    const uint* __restrict__ QScale,
+    const bfloat16_t* __restrict__ Weights,
+    const void* __restrict__ KPool,
+    const uint* __restrict__ KScale,
+    const int* __restrict__ PageTable,
+    const int* __restrict__ Lengths,
+    const int* __restrict__ Active,
+    bfloat16_t* __restrict__ Scores,
+    void* __restrict__ K_shared,
+    void* __restrict__ SFK_shared,
+    void* __restrict__ Q_shared,
+    float* __restrict__ contrib,
+    int row0,
+    int cta,
+    int ctas,
+    int rows,
+    int width,
+    int page_size,
+    int table_width,
+    int pool_pages,
+    int pool_stride,
+    int scale_stride,
+    int scale_word0,
+    const int* __restrict__ TreeSelfLogical,
+    const int* __restrict__ TreeSelfKSlot
+) {
+    int tx = threadIdx.x;
+    int act = max(Active[0], 0);
+    int exts[R];
+    int max_ext = 0;
+    int min_ext = width;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        int row = row0 + r;
+        if (row < rows) {
+            int e = min(min(max(Lengths[row], 0), act), width);
+            exts[r] = e;
+            max_ext = max(max_ext, e);
+            min_ext = min(min_ext, e);
+        } else {
+            exts[r] = 0;
+            min_ext = 0;
+        }
+    }
+    if (cta * 64 >= max_ext) return;
+
+    fp4_e2_2_t B_reg[R][2][16];
+    uint32_t sfq_reg[R][2];
+    __nv_bfloat162 w2_reg[R][2];
+
+    int smem_q_off = (((tx >> 2) * 64) + ((((((tx & 31) >> 4) + ((tx & 3) >> 1)) & 1) * 32)) + ((((((tx & 15) >> 3) + (tx & 1)) & 1) * 16)));
+    int ld_q_base = (((tx >> 6) * 1024) + (((tx & 31) >> 4) * 512) + ((tx & 7) * 64) + ((((((tx & 15) >> 3) + ((tx & 3) >> 1)) & 1) * 16)));
+    int sfq_idx0 = ((tx >> 6) * 16) + ((tx & 31) >> 2);
+
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        int row = row0 + r;
+        if (row < rows) {
+            *(fp4_e2_32_t*)(((fp4_e2_t*)Q_shared) + smem_q_off) = *(const fp4_e2_32_t*)(Q + (int64_t)row * 2048 + tx * 16);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int ki = 0; ki < 2; ++ki) {
+            int ld_q_off = ld_q_base + (((((tx & 7) >> 2) + ki) & 1) * 32);
+            tl::ptx_ldmatrix_x4(&(((fp4_e2_t*)Q_shared)[ld_q_off]), &(B_reg[r][ki][0]));
+        }
+        if (row < rows) {
+            const uint* qsc = QScale + (int64_t)row * 32;
+            sfq_reg[r][0] = qsc[sfq_idx0];
+            sfq_reg[r][1] = qsc[sfq_idx0 + 8];
+            const bfloat16_t* wptr = Weights + (int64_t)row * 32;
+            #pragma unroll
+            for (int w_i = 0; w_i < 2; ++w_i) {
+                int h0 = ((tx >> 6) * 16) + (w_i * 8) + ((tx & 3) * 2);
+                w2_reg[r][w_i] = *reinterpret_cast<const __nv_bfloat162*>(wptr + h0);
+            }
+        } else {
+            sfq_reg[r][0] = 0;
+            sfq_reg[r][1] = 0;
+            w2_reg[r][0] = __float2bfloat162_rn(0.0f);
+            w2_reg[r][1] = __float2bfloat162_rn(0.0f);
+        }
+        __syncthreads();
+    }
+
+    int num_iters = ((max(((max_ext + 63) >> 6) - cta, 0)) + ctas - 1) / ctas;
+    int sfk_base = (((tx & 63) >> 5) * 32) + ((tx & 1) * 8) + ((tx & 31) >> 2);
+
+    uint4 pre_v[2];
+    uint pre_s = 0;
+    int pre_p0 = -1;
+    for (int i = 0; i < num_iters; ++i) {
+        int p0 = (cta + i * ctas) * 64;
+        int lpage = min(p0 / page_size, table_width - 1);
+        bool same_k = (R > 1) && ((p0 % page_size) + 64 <= page_size) && (p0 + 64 <= min_ext) && (row0 + R <= rows);
+        if (same_k && table_width >= 1) {
+            int p_ref = PageTable[(int64_t)row0 * table_width + lpage];
+            #pragma unroll
+            for (int r = 1; r < R; ++r) {
+                if (PageTable[(int64_t)(row0 + r) * table_width + lpage] != p_ref) {
+                    same_k = false;
+                }
+            }
+        }
+        if (same_k) {
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (row0 + r < rows) {
+                    int sl = TreeSelfLogical[row0 + r];
+                    int ss = TreeSelfKSlot[row0 + r];
+                    if (sl >= p0 && sl < p0 + 64 && ss >= 0) {
+                        same_k = false;
+                    }
+                }
+            }
+        }
+
+        fp4_e2_2_t A_reg[2][32];
+        uint32_t sfk_reg[2];
+
+        if (same_k && (R > 1)) {
+            if (pre_p0 == p0) {
+                __tl_store_k_shared(K_shared, SFK_shared, pre_v, pre_s);
+            } else {
+                __tl_load_k_shared_dense(
+                    KPool, KScale, PageTable, K_shared, SFK_shared,
+                    row0, p0, max_ext, page_size, table_width,
+                    pool_pages, pool_stride, scale_stride, scale_word0
+                );
+            }
+            #pragma unroll
+            for (int ki = 0; ki < 2; ++ki) {
+                #pragma unroll
+                for (int i_2 = 0; i_2 < 2; ++i_2) {
+                    int ld_k_off = (((tx & 63) >> 5) * 2048) + (i_2 * 1024) + ((tx & 15) * 64) + (((((tx & 7) >> 2) + ki) & 1) * 32) + (((((tx & 31) >> 4) + ((tx & 3) >> 1)) & 1) * 16);
+                    tl::ptx_ldmatrix_x4(&(((fp4_e2_t*)K_shared)[ld_k_off]), &(A_reg[ki][i_2 * 16]));
+                }
+            }
+            sfk_reg[0] = ((const uint*)SFK_shared)[sfk_base];
+            sfk_reg[1] = ((const uint*)SFK_shared)[sfk_base + 16];
+            // The next tile's reads go out now and land while this tile computes. A fast-path tile
+            // reads row0's pages, which every row of the group shares; any other path ignores them.
+            pre_p0 = -1;
+            if (i + 1 < num_iters) {
+                int p0n = (cta + (i + 1) * ctas) * 64;
+                __tl_fetch_k_dense(
+                    KPool, KScale, PageTable, row0, p0n, max_ext, page_size, table_width,
+                    pool_pages, pool_stride, scale_stride, scale_word0, pre_v, pre_s
+                );
+                pre_p0 = p0n;
+            }
+
+            #pragma unroll
+            for (int rp = 0; rp < (R & ~1); rp += 2) {
+                if (rp > 0) __syncthreads();
+                #pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    int r = rp + sub;
+                    float acc[16];
+                    #pragma unroll
+                    for (int z = 0; z < 16; ++z) acc[z] = 0.0f;
+
+                    #pragma unroll
+                    for (int ki = 0; ki < 2; ++ki) {
+                        #pragma unroll
+                        for (int i_3 = 0; i_3 < 2; ++i_3) {
+                            tl::sm120_mma_sync_blockscaled<tl::SM120MmaBlockScaledKind::kMxf4nvf4, 2, tl::SM120MmaScaleType::kUE8M0>(
+                                acc + (i_3 * 8),
+                                reinterpret_cast<const uint32_t*>(A_reg[ki] + (i_3 * 16)),
+                                reinterpret_cast<const uint32_t*>(B_reg[r][ki] + 0),
+                                acc + (i_3 * 8),
+                                sfk_reg[i_3],
+                                sfq_reg[r][0],
+                                static_cast<uint16_t>(ki * 2), 0, static_cast<uint16_t>(ki * 2), 0
+                            );
+                            tl::sm120_mma_sync_blockscaled<tl::SM120MmaBlockScaledKind::kMxf4nvf4, 2, tl::SM120MmaScaleType::kUE8M0>(
+                                acc + (i_3 * 8 + 4),
+                                reinterpret_cast<const uint32_t*>(A_reg[ki] + (i_3 * 16)),
+                                reinterpret_cast<const uint32_t*>(B_reg[r][ki] + 8),
+                                acc + (i_3 * 8 + 4),
+                                sfk_reg[i_3],
+                                sfq_reg[r][1],
+                                static_cast<uint16_t>(ki * 2), 0, static_cast<uint16_t>(ki * 2), 0
+                            );
+                        }
+                    }
+
+                    #pragma unroll
+                    for (int i_4 = 0; i_4 < 8; ++i_4) {
+                        float2 v_ = *(float2*)(acc + (i_4 * 2));
+                        // bf16(relu(bf16(dot)) * w), a NaN dot kept as DeepSeek's relu_ keeps it: the product of two bf16 values is exact, so one
+                        // bf16x2 multiply rounds it as the float path's rounding of the float product does.
+                        __nv_bfloat162 __m = __hmax2_nan(__float22bfloat162_rn(v_), __float2bfloat162_rn(0.0f));
+                        uint1 __2;
+                        (reinterpret_cast<__nv_bfloat162*>(&__2))[0] = __hmul2(__m, w2_reg[r][(i_4 & 3) >> 1]);
+                        int p_row = (((tx & 63) >> 5) * 32) + ((i_4 >> 2) * 16) + ((i_4 & 1) * 8) + ((tx & 31) >> 2);
+                        int h_col = ((tx >> 6) * 16) + (((i_4 & 3) >> 1) * 8) + ((tx & 3) * 2);
+                        int swz_col = h_col ^ (((p_row >> 3) & 3) << 1);
+                        bfloat16_t* contrib_bf16 = reinterpret_cast<bfloat16_t*>(contrib);
+                        *(uint1*)(contrib_bf16 + ((sub * 64 + p_row) * 40 + swz_col)) = __2;
+                    }
+                }
+                __syncthreads();
+                int sub = tx >> 6;
+                int p = tx & 63;
+                int r = rp + sub;
+                int row = row0 + r;
+                int ext = (sub == 0) ? exts[rp] : exts[rp + 1];
+                int j = p0 + p;
+                if (j < ext && j < width) {
+                    asm volatile("" ::: "memory");
+                    float s = 0.0f;
+                    const bfloat16_t* c_row = reinterpret_cast<const bfloat16_t*>(contrib) + (sub * 64 + p) * 40;
+                    // Heads 2k and 2k + 1 stay adjacent under the even swizzle: one 32-bit load
+                    // each, added in head order.
+                    const uint32_t* c_pair = reinterpret_cast<const uint32_t*>(c_row);
+                    int pmask = (p >> 3) & 3;
+                    #pragma unroll
+                    for (int h2 = 0; h2 < 16; ++h2) {
+                        uint32_t two = c_pair[h2 ^ pmask];
+                        float2 f = tl::__tl_cvt_bf16x2_to_f32x2(*reinterpret_cast<__nv_bfloat162*>(&two));
+                        s += f.x;
+                        s += f.y;
+                    }
+                    Scores[(int64_t)row * width + j] = (bfloat16_t)s;
+                }
+            }
+            if constexpr ((R & 1) != 0) {
+                constexpr int r = R - 1;
+                __syncthreads();
+                float acc[16];
+                #pragma unroll
+                for (int z = 0; z < 16; ++z) acc[z] = 0.0f;
+
+                #pragma unroll
+                for (int ki = 0; ki < 2; ++ki) {
+                    #pragma unroll
+                    for (int i_3 = 0; i_3 < 2; ++i_3) {
+                        tl::sm120_mma_sync_blockscaled<tl::SM120MmaBlockScaledKind::kMxf4nvf4, 2, tl::SM120MmaScaleType::kUE8M0>(
+                            acc + (i_3 * 8),
+                            reinterpret_cast<const uint32_t*>(A_reg[ki] + (i_3 * 16)),
+                            reinterpret_cast<const uint32_t*>(B_reg[r][ki] + 0),
+                            acc + (i_3 * 8),
+                            sfk_reg[i_3],
+                            sfq_reg[r][0],
+                            static_cast<uint16_t>(ki * 2), 0, static_cast<uint16_t>(ki * 2), 0
+                        );
+                        tl::sm120_mma_sync_blockscaled<tl::SM120MmaBlockScaledKind::kMxf4nvf4, 2, tl::SM120MmaScaleType::kUE8M0>(
+                            acc + (i_3 * 8 + 4),
+                            reinterpret_cast<const uint32_t*>(A_reg[ki] + (i_3 * 16)),
+                            reinterpret_cast<const uint32_t*>(B_reg[r][ki] + 8),
+                            acc + (i_3 * 8 + 4),
+                            sfk_reg[i_3],
+                            sfq_reg[r][1],
+                            static_cast<uint16_t>(ki * 2), 0, static_cast<uint16_t>(ki * 2), 0
+                        );
+                    }
+                }
+                #pragma unroll
+                for (int i_4 = 0; i_4 < 8; ++i_4) {
+                    float2 v_ = *(float2*)(acc + (i_4 * 2));
+                    __nv_bfloat162 __m = __hmax2_nan(__float22bfloat162_rn(v_), __float2bfloat162_rn(0.0f));
+                    uint1 __2;
+                    (reinterpret_cast<__nv_bfloat162*>(&__2))[0] = __hmul2(__m, w2_reg[r][(i_4 & 3) >> 1]);
+                    int p_row = (((tx & 63) >> 5) * 32) + ((i_4 >> 2) * 16) + ((i_4 & 1) * 8) + ((tx & 31) >> 2);
+                    int h_col = ((tx >> 6) * 16) + (((i_4 & 3) >> 1) * 8) + ((tx & 3) * 2);
+                    int swz_col = h_col ^ (((p_row >> 3) & 3) << 1);
+                    bfloat16_t* contrib_bf16 = reinterpret_cast<bfloat16_t*>(contrib);
+                    *(uint1*)(contrib_bf16 + (p_row * 40 + swz_col)) = __2;
+                }
+                __syncthreads();
+                if (tx < 64) {
+                    int j = p0 + tx;
+                    if (j < width) {
+                        asm volatile("" ::: "memory");
+                        float s = 0.0f;
+                        const bfloat16_t* c_row = reinterpret_cast<const bfloat16_t*>(contrib) + tx * 40;
+                        const uint32_t* c_pair = reinterpret_cast<const uint32_t*>(c_row);
+                        int pmask = (tx >> 3) & 3;
+                        #pragma unroll
+                        for (int h2 = 0; h2 < 16; ++h2) {
+                            uint32_t two = c_pair[h2 ^ pmask];
+                            float2 f = tl::__tl_cvt_bf16x2_to_f32x2(*reinterpret_cast<__nv_bfloat162*>(&two));
+                            s += f.x;
+                            s += f.y;
+                        }
+                        Scores[(int64_t)(row0 + r) * width + j] = (bfloat16_t)s;
+                    }
+                }
+            }
+            continue;
+        }
+
+        int loaded_page = -2;
+        bool full_tile_ok = ((p0 % page_size) + 64 <= page_size);
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            int row = row0 + r;
+            int ext = exts[r];
+            if (p0 < ext) {
+                int sl_r = TreeSelfLogical[row];
+                int ss_r = TreeSelfKSlot[row];
+                bool has_self = (sl_r >= p0 && sl_r < p0 + 64 && ss_r >= 0);
+                bool is_full = full_tile_ok && (p0 + 64 <= ext) && !has_self;
+                int cur_p = (table_width >= 1) ? PageTable[(int64_t)row * table_width + lpage] : 0;
+                if (has_self || !is_full || cur_p != loaded_page) {
+                    __syncthreads();
+                    if (has_self) {
+                        __tl_load_k_shared_dense_tree(
+                            KPool, KScale, PageTable, K_shared, SFK_shared,
+                            row, p0, ext, page_size, table_width,
+                            pool_pages, pool_stride, scale_stride, scale_word0,
+                            sl_r, ss_r
+                        );
+                    } else {
+                        __tl_load_k_shared_dense(
+                            KPool, KScale, PageTable, K_shared, SFK_shared,
+                            row, p0, ext, page_size, table_width,
+                            pool_pages, pool_stride, scale_stride, scale_word0
+                        );
+                    }
+                    #pragma unroll
+                    for (int ki = 0; ki < 2; ++ki) {
+                        #pragma unroll
+                        for (int i_2 = 0; i_2 < 2; ++i_2) {
+                            int ld_k_off = (((tx & 63) >> 5) * 2048) + (i_2 * 1024) + ((tx & 15) * 64) + (((((tx & 7) >> 2) + ki) & 1) * 32) + (((((tx & 31) >> 4) + ((tx & 3) >> 1)) & 1) * 16);
+                            tl::ptx_ldmatrix_x4(&(((fp4_e2_t*)K_shared)[ld_k_off]), &(A_reg[ki][i_2 * 16]));
+                        }
+                    }
+                    sfk_reg[0] = ((const uint*)SFK_shared)[sfk_base];
+                    sfk_reg[1] = ((const uint*)SFK_shared)[sfk_base + 16];
+                    loaded_page = is_full ? cur_p : -2;
+                }
+
+                float acc[16];
+                #pragma unroll
+                for (int z = 0; z < 16; ++z) acc[z] = 0.0f;
+
+                #pragma unroll
+                for (int ki = 0; ki < 2; ++ki) {
+                    #pragma unroll
+                    for (int i_3 = 0; i_3 < 2; ++i_3) {
+                        tl::sm120_mma_sync_blockscaled<tl::SM120MmaBlockScaledKind::kMxf4nvf4, 2, tl::SM120MmaScaleType::kUE8M0>(
+                            acc + (i_3 * 8),
+                            reinterpret_cast<const uint32_t*>(A_reg[ki] + (i_3 * 16)),
+                            reinterpret_cast<const uint32_t*>(B_reg[r][ki] + 0),
+                            acc + (i_3 * 8),
+                            sfk_reg[i_3],
+                            sfq_reg[r][0],
+                            static_cast<uint16_t>(ki * 2), 0, static_cast<uint16_t>(ki * 2), 0
+                        );
+                        tl::sm120_mma_sync_blockscaled<tl::SM120MmaBlockScaledKind::kMxf4nvf4, 2, tl::SM120MmaScaleType::kUE8M0>(
+                            acc + (i_3 * 8 + 4),
+                            reinterpret_cast<const uint32_t*>(A_reg[ki] + (i_3 * 16)),
+                            reinterpret_cast<const uint32_t*>(B_reg[r][ki] + 8),
+                            acc + (i_3 * 8 + 4),
+                            sfk_reg[i_3],
+                            sfq_reg[r][1],
+                            static_cast<uint16_t>(ki * 2), 0, static_cast<uint16_t>(ki * 2), 0
+                        );
+                    }
+                }
+
+                if (r > 0) __syncthreads();
+                #pragma unroll
+                for (int i_4 = 0; i_4 < 8; ++i_4) {
+                    float2 v_ = *(float2*)(acc + (i_4 * 2));
+                    // bf16(relu(bf16(dot)) * w), a NaN dot kept as DeepSeek's relu_ keeps it: the product of two bf16 values is exact, so one
+                    // bf16x2 multiply rounds it as the float path's rounding of the float product does.
+                    __nv_bfloat162 __m = __hmax2_nan(__float22bfloat162_rn(v_), __float2bfloat162_rn(0.0f));
+                    uint1 __2;
+                    (reinterpret_cast<__nv_bfloat162*>(&__2))[0] = __hmul2(__m, w2_reg[r][(i_4 & 3) >> 1]);
+                    int p_row = (((tx & 63) >> 5) * 32) + ((i_4 >> 2) * 16) + ((i_4 & 1) * 8) + ((tx & 31) >> 2);
+                    int h_col = ((tx >> 6) * 16) + (((i_4 & 3) >> 1) * 8) + ((tx & 3) * 2);
+                    int swz_col = h_col ^ (((p_row >> 3) & 3) << 1);
+                    bfloat16_t* contrib_bf16 = reinterpret_cast<bfloat16_t*>(contrib);
+                    *(uint1*)(contrib_bf16 + (p_row * 40 + swz_col)) = __2;
+                }
+                __syncthreads();
+                if (tx < 64) {
+                    int j = p0 + tx;
+                    if (j < ext && j < width) {
+                        asm volatile("" ::: "memory");
+                        float s = 0.0f;
+                        const bfloat16_t* c_row = reinterpret_cast<const bfloat16_t*>(contrib) + tx * 40;
+                        const uint32_t* c_pair = reinterpret_cast<const uint32_t*>(c_row);
+                        int pmask = (tx >> 3) & 3;
+                        #pragma unroll
+                        for (int h2 = 0; h2 < 16; ++h2) {
+                            uint32_t two = c_pair[h2 ^ pmask];
+                            float2 f = tl::__tl_cvt_bf16x2_to_f32x2(*reinterpret_cast<__nv_bfloat162*>(&two));
+                            s += f.x;
+                            s += f.y;
+                        }
+                        Scores[(int64_t)row * width + j] = (bfloat16_t)s;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+
 __device__ __forceinline__ void __tl_score_row_candidates_fast(
     const fp4_e2_t* __restrict__ Q,
     const uint* __restrict__ QScale,
@@ -1132,6 +1683,7 @@ def indexer_score_v41(
     threads: int = 128,
     max_ctas: int = 128,
     row_group: int = 0,
+    use_tree: bool = False,
 ):
     """Build the score kernel. Inputs:
 
@@ -1218,6 +1770,8 @@ def indexer_score_v41(
         whole,
         whole_position,
         Scores,
+        TreeSelfLogical=None,
+        TreeSelfKSlot=None,
     ):
         K_shared = T.alloc_shared([block_P, D], fp4)
         Q_shared = T.alloc_shared([heads, D], fp4)
@@ -1250,7 +1804,28 @@ def indexer_score_v41(
                 # the end. Only the tile holding a candidate row's count bounds its
                 # positions by it: a tile ``whole`` below the count takes
                 # ``whole_position``, chosen once for the tile.
-                if use_vec128 and not candidates:
+                if use_vec128 and not candidates and use_tree:
+                    T.call_extern(
+                        "handle",
+                        "__tl_load_k_shared_dense_tree",
+                        T.address_of(KPool[0, 0]),
+                        T.address_of(KScale[0, 0]),
+                        T.address_of(PageTable[0, 0]),
+                        T.address_of(K_shared[0, 0]),
+                        T.address_of(SFK_shared[0, 0]),
+                        row,
+                        p0,
+                        extent,
+                        page_size,
+                        table_width,
+                        pool_pages,
+                        pool_stride,
+                        scale_stride,
+                        scale_word0,
+                        TreeSelfLogical[row],
+                        TreeSelfKSlot[row],
+                    )
+                elif use_vec128 and not candidates:
                     T.call_extern(
                         "handle",
                         "__tl_load_k_shared_dense",
@@ -1268,6 +1843,29 @@ def indexer_score_v41(
                         pool_stride,
                         scale_stride,
                         scale_word0,
+                    )
+                elif use_vec128 and candidates and use_tree:
+                    T.call_extern(
+                        "handle",
+                        "__tl_load_k_shared_candidates_tree",
+                        T.address_of(KPool[0, 0]),
+                        T.address_of(KScale[0, 0]),
+                        T.address_of(PageTable[0, 0]),
+                        T.address_of(Candidates[0, 0]),
+                        T.address_of(K_shared[0, 0]),
+                        T.address_of(SFK_shared[0, 0]),
+                        row,
+                        p0,
+                        extent,
+                        blocks,
+                        page_size,
+                        table_width,
+                        pool_pages,
+                        pool_stride,
+                        scale_stride,
+                        scale_word0,
+                        TreeSelfLogical[row],
+                        TreeSelfKSlot[row],
                     )
                 elif use_vec128 and candidates:
                     T.call_extern(
@@ -1383,6 +1981,68 @@ def indexer_score_v41(
             "even 4-way contrib_bf16 XOR swizzle requires heads in [8, 32] divisible by 8"
         )
     scale_word0 = page_size * D // 2 // 4
+    if not candidates and fast_vec128 and row_group > 0 and use_tree:
+        row_blocks = T.ceildiv(rows, row_group)
+
+        @T.prim_func
+        def indexer_score_tree(
+            Q: T.Tensor([rows, heads, D], fp4),
+            QScale: T.Tensor([rows, heads], T.uint32),
+            Weights: T.Tensor([rows, heads], T.bfloat16),
+            KPool: T.StridedTensor([pool_pages, page_words * 8], [pool_stride, 1], fp4),
+            KScale: T.StridedTensor(
+                [pool_pages, page_words], [scale_stride, 1], T.uint32
+            ),
+            PageTable: T.Tensor([rows, table_width], T.int32),
+            Lengths: T.Tensor([rows], T.int32),
+            Active: T.Tensor([1], T.int32),
+            Scores: T.Tensor([rows, width], T.bfloat16),
+            TreeSelfLogical: T.Tensor([rows], T.int32),
+            TreeSelfKSlot: T.Tensor([rows], T.int32),
+        ):
+            with T.Kernel(ctas, row_blocks, threads=threads) as (bx, by):
+                T.import_source(_SCORE_LOAD_HEADER)
+                pdl.chain()
+                linear_block = by * ctas + bx
+                cta = linear_block // row_blocks
+                rb = linear_block % row_blocks
+                K_shared = T.alloc_shared([block_P, D], fp4)
+                SFK_shared = T.alloc_shared([block_P, 1], T.uint32)
+                Q_shared = T.alloc_shared([heads, D], fp4)
+                contrib = T.alloc_shared([block_P, 40], T.float32)
+                T.call_extern(
+                    "handle",
+                    f"__tl_score_rows_dense_fast_tree<{row_group}>",
+                    T.address_of(Q[0, 0, 0]),
+                    T.address_of(QScale[0, 0]),
+                    T.address_of(Weights[0, 0]),
+                    T.address_of(KPool[0, 0]),
+                    T.address_of(KScale[0, 0]),
+                    T.address_of(PageTable[0, 0]),
+                    T.address_of(Lengths[0]),
+                    T.address_of(Active[0]),
+                    T.address_of(Scores[0, 0]),
+                    T.address_of(K_shared[0, 0]),
+                    T.address_of(SFK_shared[0, 0]),
+                    T.address_of(Q_shared[0, 0]),
+                    T.address_of(contrib[0, 0]),
+                    rb * row_group,
+                    cta,
+                    ctas,
+                    rows,
+                    width,
+                    page_size,
+                    table_width,
+                    pool_pages,
+                    pool_stride,
+                    scale_stride,
+                    scale_word0,
+                    T.address_of(TreeSelfLogical[0]),
+                    T.address_of(TreeSelfKSlot[0]),
+                )
+
+        return indexer_score_tree
+
     if not candidates and fast_vec128 and row_group > 0:
         row_blocks = T.ceildiv(rows, row_group)
 
@@ -1440,6 +2100,100 @@ def indexer_score_v41(
                 )
 
         return indexer_score
+
+    if not candidates and fast_vec128 and use_tree:
+        row_blocks = T.if_then_else(rows >= 64, T.ceildiv(rows, 4), T.ceildiv(rows, 2))
+
+        @T.prim_func
+        def indexer_score_tree(
+            Q: T.Tensor([rows, heads, D], fp4),
+            QScale: T.Tensor([rows, heads], T.uint32),
+            Weights: T.Tensor([rows, heads], T.bfloat16),
+            KPool: T.StridedTensor([pool_pages, page_words * 8], [pool_stride, 1], fp4),
+            KScale: T.StridedTensor(
+                [pool_pages, page_words], [scale_stride, 1], T.uint32
+            ),
+            PageTable: T.Tensor([rows, table_width], T.int32),
+            Lengths: T.Tensor([rows], T.int32),
+            Active: T.Tensor([1], T.int32),
+            Scores: T.Tensor([rows, width], T.bfloat16),
+            TreeSelfLogical: T.Tensor([rows], T.int32),
+            TreeSelfKSlot: T.Tensor([rows], T.int32),
+        ):
+            with T.Kernel(ctas, row_blocks, threads=threads) as (bx, by):
+                T.import_source(_SCORE_LOAD_HEADER)
+                pdl.chain()
+                linear_block = by * ctas + bx
+                cta = linear_block // row_blocks
+                rb = linear_block % row_blocks
+                K_shared = T.alloc_shared([block_P, D], fp4)
+                SFK_shared = T.alloc_shared([block_P, 1], T.uint32)
+                Q_shared = T.alloc_shared([heads, D], fp4)
+                contrib = T.alloc_shared([block_P, 40], T.float32)
+                if rows >= 64:
+                    T.call_extern(
+                        "handle",
+                        "__tl_score_rows_dense_fast_tree<4>",
+                        T.address_of(Q[0, 0, 0]),
+                        T.address_of(QScale[0, 0]),
+                        T.address_of(Weights[0, 0]),
+                        T.address_of(KPool[0, 0]),
+                        T.address_of(KScale[0, 0]),
+                        T.address_of(PageTable[0, 0]),
+                        T.address_of(Lengths[0]),
+                        T.address_of(Active[0]),
+                        T.address_of(Scores[0, 0]),
+                        T.address_of(K_shared[0, 0]),
+                        T.address_of(SFK_shared[0, 0]),
+                        T.address_of(Q_shared[0, 0]),
+                        T.address_of(contrib[0, 0]),
+                        rb * 4,
+                        cta,
+                        ctas,
+                        rows,
+                        width,
+                        page_size,
+                        table_width,
+                        pool_pages,
+                        pool_stride,
+                        scale_stride,
+                        scale_word0,
+                        T.address_of(TreeSelfLogical[0]),
+                        T.address_of(TreeSelfKSlot[0]),
+                    )
+                else:
+                    T.call_extern(
+                        "handle",
+                        "__tl_score_rows_dense_fast_tree<2>",
+                        T.address_of(Q[0, 0, 0]),
+                        T.address_of(QScale[0, 0]),
+                        T.address_of(Weights[0, 0]),
+                        T.address_of(KPool[0, 0]),
+                        T.address_of(KScale[0, 0]),
+                        T.address_of(PageTable[0, 0]),
+                        T.address_of(Lengths[0]),
+                        T.address_of(Active[0]),
+                        T.address_of(Scores[0, 0]),
+                        T.address_of(K_shared[0, 0]),
+                        T.address_of(SFK_shared[0, 0]),
+                        T.address_of(Q_shared[0, 0]),
+                        T.address_of(contrib[0, 0]),
+                        rb * 2,
+                        cta,
+                        ctas,
+                        rows,
+                        width,
+                        page_size,
+                        table_width,
+                        pool_pages,
+                        pool_stride,
+                        scale_stride,
+                        scale_word0,
+                        T.address_of(TreeSelfLogical[0]),
+                        T.address_of(TreeSelfKSlot[0]),
+                    )
+
+        return indexer_score_tree
 
     if not candidates and fast_vec128:
         row_blocks = T.if_then_else(rows >= 64, T.ceildiv(rows, 4), T.ceildiv(rows, 2))
@@ -1529,6 +2283,55 @@ def indexer_score_v41(
 
         return indexer_score
 
+    if not candidates and use_tree:
+
+        @T.prim_func
+        def indexer_score_tree(
+            Q: T.Tensor([rows, heads, D], fp4),
+            QScale: T.Tensor([rows, heads], T.uint32),
+            Weights: T.Tensor([rows, heads], T.bfloat16),
+            KPool: T.StridedTensor([pool_pages, page_words * 8], [pool_stride, 1], fp4),
+            KScale: T.StridedTensor(
+                [pool_pages, page_words], [scale_stride, 1], T.uint32
+            ),
+            PageTable: T.Tensor([rows, table_width], T.int32),
+            Lengths: T.Tensor([rows], T.int32),
+            Active: T.Tensor([1], T.int32),
+            Scores: T.Tensor([rows, width], T.bfloat16),
+            TreeSelfLogical: T.Tensor([rows], T.int32),
+            TreeSelfKSlot: T.Tensor([rows], T.int32),
+        ):
+            with T.Kernel(ctas, rows, threads=threads) as (bx, by):
+                if use_vec128:
+                    T.import_source(_SCORE_LOAD_HEADER)
+                pdl.chain()
+                linear_block = by * ctas + bx
+                cta = linear_block // rows
+                row = linear_block % rows
+                extent = _row_extent(Lengths, Active, row, width)
+                score_row(
+                    Q,
+                    QScale,
+                    Weights,
+                    KPool,
+                    KScale,
+                    PageTable,
+                    None,
+                    row,
+                    cta,
+                    extent,
+                    lambda p0, p: p0 + p,
+                    lambda p0, p: True,
+                    lambda p0, p: p0 + p < extent,
+                    None,
+                    None,
+                    Scores,
+                    TreeSelfLogical,
+                    TreeSelfKSlot,
+                )
+
+        return indexer_score_tree
+
     if not candidates:
 
         @T.prim_func
@@ -1599,10 +2402,13 @@ def indexer_score_v41(
             p0,
             lane,
             stage,
+            sl=None,
+            ss=None,
         ):
             my_page = T.alloc_var(T.int32, init=0)
             my_base = T.alloc_var(T.int32, init=0)
             my_bv = T.alloc_var(T.int32, init=0)
+            my_blk = T.alloc_var(T.int32, init=-1)
             if lane < 4:
                 raw_blk = Candidates[row, (p0 >> 3) + lane]
                 if (raw_blk >= 0) & (table_width >= 1):
@@ -1611,6 +2417,7 @@ def indexer_score_v41(
                     my_page = T.min(T.max(raw_pg, 0), pool_pages - 1)
                     my_base = (raw_blk % blocks_per_page) * CANDIDATE_BLOCK
                     my_bv = 1
+                    my_blk = raw_blk
                 blk_valid_s[stage, lane] = my_bv
             c = lane & 3
             off = lane >> 2
@@ -1619,23 +2426,58 @@ def indexer_score_v41(
                 bs = T.shfl_sync(my_base, b_i, 32)
                 bv = T.shfl_sync(my_bv, b_i, 32)
                 p = b_i * 8 + off
-                vld = (bv != 0) & (pg >= 0) & (pg < pool_pages)
-                T.ptx_cp_async(
-                    T.access_ptr(K_s[stage, p, c * 32], "w", 32),
-                    T.access_ptr(KPool[pg, (bs + off) * D + c * 32], "r", 32),
-                    32,
-                    predicate=vld,
-                )
-                if lane < 2:
-                    sp = b_i * 8 + lane * 4
+                if use_tree:
+                    blk_i = T.shfl_sync(my_blk, b_i, 32)
+                    is_self = (
+                        (sl >= 0)
+                        & (ss >= 0)
+                        & (blk_i >= 0)
+                        & ((blk_i * CANDIDATE_BLOCK + off) == sl)
+                    )
+                    k_pg = T.if_then_else(is_self, ss // page_size, pg)
+                    k_off = T.if_then_else(is_self, ss % page_size, bs + off)
+                    k_vld = (bv != 0) & (k_pg >= 0) & (k_pg < pool_pages)
                     T.ptx_cp_async(
-                        T.access_ptr(SFK_s[stage, sp, 0], "w", 4),
-                        T.access_ptr(
-                            KScale[pg, scale_word0 + bs + lane * 4], "r", 4
-                        ),
-                        4,
+                        T.access_ptr(K_s[stage, p, c * 32], "w", 32),
+                        T.access_ptr(KPool[k_pg, k_off * D + c * 32], "r", 32),
+                        32,
+                        predicate=k_vld,
+                    )
+                    if lane < 8:
+                        sp = b_i * 8 + lane
+                        is_self_s = (
+                            (sl >= 0)
+                            & (ss >= 0)
+                            & (blk_i >= 0)
+                            & ((blk_i * CANDIDATE_BLOCK + lane) == sl)
+                        )
+                        s_pg = T.if_then_else(is_self_s, ss // page_size, pg)
+                        s_off = T.if_then_else(is_self_s, ss % page_size, bs + lane)
+                        svld = (bv != 0) & (s_pg >= 0) & (s_pg < pool_pages)
+                        T.ptx_cp_async(
+                            T.access_ptr(SFK_s[stage, sp, 0], "w", 1),
+                            T.access_ptr(KScale[s_pg, scale_word0 + s_off], "r", 1),
+                            1,
+                            predicate=svld,
+                        )
+                else:
+                    vld = (bv != 0) & (pg >= 0) & (pg < pool_pages)
+                    T.ptx_cp_async(
+                        T.access_ptr(K_s[stage, p, c * 32], "w", 32),
+                        T.access_ptr(KPool[pg, (bs + off) * D + c * 32], "r", 32),
+                        32,
                         predicate=vld,
                     )
+                    if lane < 2:
+                        sp = b_i * 8 + lane * 4
+                        T.ptx_cp_async(
+                            T.access_ptr(SFK_s[stage, sp, 0], "w", 4),
+                            T.access_ptr(
+                                KScale[pg, scale_word0 + bs + lane * 4], "r", 4
+                            ),
+                            4,
+                            predicate=vld,
+                        )
             T.ptx_commit_group()
 
         @T.macro
@@ -1652,10 +2494,13 @@ def indexer_score_v41(
             extent,
             lane,
             stage,
+            sl=None,
+            ss=None,
         ):
             my_page = T.alloc_var(T.int32, init=0)
             my_base = T.alloc_var(T.int32, init=0)
             my_bv = T.alloc_var(T.int32, init=0)
+            my_blk = T.alloc_var(T.int32, init=-1)
             if lane < 4:
                 raw_blk = Candidates[row, (p0 >> 3) + lane]
                 if (raw_blk >= 0) & (table_width >= 1):
@@ -1664,6 +2509,7 @@ def indexer_score_v41(
                     my_page = T.min(T.max(raw_pg, 0), pool_pages - 1)
                     my_base = (raw_blk % blocks_per_page) * CANDIDATE_BLOCK
                     my_bv = 1
+                    my_blk = raw_blk
                 blk_valid_s[stage, lane] = my_bv
             c = lane & 3
             off = lane >> 2
@@ -1672,32 +2518,77 @@ def indexer_score_v41(
                 bs = T.shfl_sync(my_base, b_i, 32)
                 bv = T.shfl_sync(my_bv, b_i, 32)
                 p = b_i * 8 + off
-                vld = (
-                    (bv != 0)
-                    & (pg >= 0)
-                    & (pg < pool_pages)
-                    & (p0 + p < extent)
-                )
-                T.ptx_cp_async(
-                    T.access_ptr(K_s[stage, p, c * 32], "w", 32),
-                    T.access_ptr(KPool[pg, (bs + off) * D + c * 32], "r", 32),
-                    32,
-                    predicate=vld,
-                )
-                if lane < 8:
-                    sp = b_i * 8 + lane
-                    svld = (
+                if use_tree:
+                    blk_i = T.shfl_sync(my_blk, b_i, 32)
+                    is_self = (
+                        (sl >= 0)
+                        & (ss >= 0)
+                        & (blk_i >= 0)
+                        & ((blk_i * CANDIDATE_BLOCK + off) == sl)
+                    )
+                    k_pg = T.if_then_else(is_self, ss // page_size, pg)
+                    k_off = T.if_then_else(is_self, ss % page_size, bs + off)
+                    vld = (
+                        (bv != 0)
+                        & (k_pg >= 0)
+                        & (k_pg < pool_pages)
+                        & (p0 + p < extent)
+                    )
+                    T.ptx_cp_async(
+                        T.access_ptr(K_s[stage, p, c * 32], "w", 32),
+                        T.access_ptr(KPool[k_pg, k_off * D + c * 32], "r", 32),
+                        32,
+                        predicate=vld,
+                    )
+                    if lane < 8:
+                        sp = b_i * 8 + lane
+                        is_self_s = (
+                            (sl >= 0)
+                            & (ss >= 0)
+                            & (blk_i >= 0)
+                            & ((blk_i * CANDIDATE_BLOCK + lane) == sl)
+                        )
+                        s_pg = T.if_then_else(is_self_s, ss // page_size, pg)
+                        s_off = T.if_then_else(is_self_s, ss % page_size, bs + lane)
+                        svld = (
+                            (bv != 0)
+                            & (s_pg >= 0)
+                            & (s_pg < pool_pages)
+                            & (p0 + sp < extent)
+                        )
+                        T.ptx_cp_async(
+                            T.access_ptr(SFK_s[stage, sp, 0], "w", 1),
+                            T.access_ptr(KScale[s_pg, scale_word0 + s_off], "r", 1),
+                            1,
+                            predicate=svld,
+                        )
+                else:
+                    vld = (
                         (bv != 0)
                         & (pg >= 0)
                         & (pg < pool_pages)
-                        & (p0 + sp < extent)
+                        & (p0 + p < extent)
                     )
                     T.ptx_cp_async(
-                        T.access_ptr(SFK_s[stage, sp, 0], "w", 1),
-                        T.access_ptr(KScale[pg, scale_word0 + bs + lane], "r", 1),
-                        1,
-                        predicate=svld,
+                        T.access_ptr(K_s[stage, p, c * 32], "w", 32),
+                        T.access_ptr(KPool[pg, (bs + off) * D + c * 32], "r", 32),
+                        32,
+                        predicate=vld,
                     )
+                    if lane < 8:
+                        sp = b_i * 8 + lane
+                        svld = (
+                            (bv != 0)
+                            & (pg >= 0)
+                            & (pg < pool_pages)
+                            & (p0 + sp < extent)
+                        )
+                        T.ptx_cp_async(
+                            T.access_ptr(SFK_s[stage, sp, 0], "w", 1),
+                            T.access_ptr(KScale[pg, scale_word0 + bs + lane], "r", 1),
+                            1,
+                            predicate=svld,
+                        )
             T.ptx_commit_group()
 
         @T.macro
@@ -1824,29 +2715,29 @@ def indexer_score_v41(
                         -T.infinity(T.bfloat16),
                     )
 
-        @T.prim_func
-        def indexer_score(
-            Q: T.Tensor([rows, heads, D], fp4),
-            QScale: T.Tensor([rows, heads], T.uint32),
-            Weights: T.Tensor([rows, heads], T.bfloat16),
-            KPool: T.StridedTensor(
-                [pool_pages, page_words * 8], [pool_stride, 1], fp4
-            ),
-            KScale: T.StridedTensor(
-                [pool_pages, page_words], [scale_stride, 1], T.uint32
-            ),
-            PageTable: T.Tensor([rows, table_width], T.int32),
-            Lengths: T.Tensor([rows], T.int32),
-            Active: T.Tensor([1], T.int32),
-            Candidates: T.Tensor([rows, blocks], T.int32),
-            CandidateLengths: T.Tensor([rows], T.int32),
-            Scores: T.Tensor([rows, width], T.bfloat16),
+        @T.macro
+        def fast_cand_body(
+            Q,
+            QScale,
+            Weights,
+            KPool,
+            KScale,
+            PageTable,
+            Lengths,
+            Active,
+            Candidates,
+            CandidateLengths,
+            Scores,
+            TreeSelfLogical=None,
+            TreeSelfKSlot=None,
         ):
             with T.Kernel(rows, cand_ctas, threads=32) as (row, cta):
                 T.import_source(_BF16X2_EPILOGUE_HEADER)
                 T.annotate_min_blocks_per_sm(15)
                 pdl.chain()
                 lane = T.get_thread_binding()
+                sl = T.alloc_var(T.int32, init=TreeSelfLogical[row] if use_tree else -1)
+                ss = T.alloc_var(T.int32, init=TreeSelfKSlot[row] if use_tree else -1)
                 t_in_q = lane & 3
                 gid = lane >> 2
 
@@ -1921,6 +2812,8 @@ def indexer_score_v41(
                                 t_start * cand_block_P,
                                 lane,
                                 0,
+                                sl,
+                                ss,
                             )
                             if 1 < n_whole:
                                 issue_cand_whole(
@@ -1935,6 +2828,8 @@ def indexer_score_v41(
                                     (t_start + 1) * cand_block_P,
                                     lane,
                                     1,
+                                    sl,
+                                    ss,
                                 )
                             n_pairs = n_whole >> 1
                             for it2 in T.serial(n_pairs):
@@ -1971,6 +2866,8 @@ def indexer_score_v41(
                                         (t_start + it0 + 2) * cand_block_P,
                                         lane,
                                         0,
+                                        sl,
+                                        ss,
                                     )
                                 epilogue_cand_t32(
                                     acc,
@@ -2024,6 +2921,8 @@ def indexer_score_v41(
                                         (t_start + it1 + 2) * cand_block_P,
                                         lane,
                                         1,
+                                        sl,
+                                        ss,
                                     )
                                 epilogue_cand_t32(
                                     acc,
@@ -2093,6 +2992,8 @@ def indexer_score_v41(
                                 extent,
                                 lane,
                                 0,
+                                sl,
+                                ss,
                             )
                             T.ptx_wait_group(0)
                             T.sync_warp()
@@ -2144,6 +3045,8 @@ def indexer_score_v41(
                                 extent,
                                 lane,
                                 0,
+                                sl,
+                                ss,
                             )
                             T.ptx_wait_group(0)
                             T.sync_warp()
@@ -2179,7 +3082,106 @@ def indexer_score_v41(
                                 True,
                             )
 
+
+        if use_tree:
+
+            @T.prim_func
+            def indexer_score_cand_tree(
+                Q: T.Tensor([rows, heads, D], fp4),
+                QScale: T.Tensor([rows, heads], T.uint32),
+                Weights: T.Tensor([rows, heads], T.bfloat16),
+                KPool: T.StridedTensor(
+                    [pool_pages, page_words * 8], [pool_stride, 1], fp4
+                ),
+                KScale: T.StridedTensor(
+                    [pool_pages, page_words], [scale_stride, 1], T.uint32
+                ),
+                PageTable: T.Tensor([rows, table_width], T.int32),
+                Lengths: T.Tensor([rows], T.int32),
+                Active: T.Tensor([1], T.int32),
+                Candidates: T.Tensor([rows, blocks], T.int32),
+                CandidateLengths: T.Tensor([rows], T.int32),
+                Scores: T.Tensor([rows, width], T.bfloat16),
+                TreeSelfLogical: T.Tensor([rows], T.int32),
+                TreeSelfKSlot: T.Tensor([rows], T.int32),
+            ):
+                fast_cand_body(
+                    Q, QScale, Weights, KPool, KScale, PageTable,
+                    Lengths, Active, Candidates, CandidateLengths, Scores,
+                    TreeSelfLogical, TreeSelfKSlot,
+                )
+
+            return indexer_score_cand_tree
+
+        @T.prim_func
+        def indexer_score(
+            Q: T.Tensor([rows, heads, D], fp4),
+            QScale: T.Tensor([rows, heads], T.uint32),
+            Weights: T.Tensor([rows, heads], T.bfloat16),
+            KPool: T.StridedTensor(
+                [pool_pages, page_words * 8], [pool_stride, 1], fp4
+            ),
+            KScale: T.StridedTensor(
+                [pool_pages, page_words], [scale_stride, 1], T.uint32
+            ),
+            PageTable: T.Tensor([rows, table_width], T.int32),
+            Lengths: T.Tensor([rows], T.int32),
+            Active: T.Tensor([1], T.int32),
+            Candidates: T.Tensor([rows, blocks], T.int32),
+            CandidateLengths: T.Tensor([rows], T.int32),
+            Scores: T.Tensor([rows, width], T.bfloat16),
+        ):
+            fast_cand_body(
+                Q, QScale, Weights, KPool, KScale, PageTable,
+                Lengths, Active, Candidates, CandidateLengths, Scores,
+            )
         return indexer_score
+
+    if use_tree:
+
+        @T.prim_func
+        def indexer_score_cand_tree(
+            Q: T.Tensor([rows, heads, D], fp4),
+            QScale: T.Tensor([rows, heads], T.uint32),
+            Weights: T.Tensor([rows, heads], T.bfloat16),
+            KPool: T.StridedTensor([pool_pages, page_words * 8], [pool_stride, 1], fp4),
+            KScale: T.StridedTensor([pool_pages, page_words], [scale_stride, 1], T.uint32),
+            PageTable: T.Tensor([rows, table_width], T.int32),
+            Lengths: T.Tensor([rows], T.int32),
+            Active: T.Tensor([1], T.int32),
+            Candidates: T.Tensor([rows, blocks], T.int32),
+            CandidateLengths: T.Tensor([rows], T.int32),
+            Scores: T.Tensor([rows, width], T.bfloat16),
+            TreeSelfLogical: T.Tensor([rows], T.int32),
+            TreeSelfKSlot: T.Tensor([rows], T.int32),
+        ):
+            with T.Kernel(ctas, rows, threads=threads) as (cta, row):
+                if use_vec128:
+                    T.import_source(_SCORE_LOAD_HEADER)
+                pdl.chain()
+                extent = _row_extent(CandidateLengths, None, row, width)
+                score_row(
+                    Q,
+                    QScale,
+                    Weights,
+                    KPool,
+                    KScale,
+                    PageTable,
+                    Candidates,
+                    row,
+                    cta,
+                    extent,
+                    lambda p0, p: _candidate_position(Candidates, row, p0 + p, extent),
+                    lambda p0, p: _candidate_block(Candidates, row, p0 + p) >= 0,
+                    lambda p0, p: True,
+                    lambda p0: p0 + block_P <= extent,
+                    lambda p0, p: _candidate_position(Candidates, row, p0 + p),
+                    Scores,
+                    TreeSelfLogical,
+                    TreeSelfKSlot,
+                )
+
+        return indexer_score_cand_tree
 
     @T.prim_func
     def indexer_score(
@@ -5189,14 +6191,20 @@ class IndexerV41Plan:
         topk=INDEX_TOPK,
         candidates=False,
         candidate_blocks=False,
+        use_tree=False,
     ):
         assert not (candidates and candidate_blocks), (
             "a layer reads or publishes candidates, not both"
         )
         self.width, self.page_size, self.topk = width, page_size, topk
         self.candidates, self.candidate_blocks = candidates, candidate_blocks
-        self.score = _make(_score_call(width, page_size, candidates))
-        self.score_decode = _make(_score_decode_call(width, page_size, candidates))
+        self.use_tree = bool(use_tree)
+        self.score = _make(
+            _score_call(width, page_size, candidates, use_tree=self.use_tree)
+        )
+        self.score_decode = _make(
+            _score_decode_call(width, page_size, candidates, use_tree=self.use_tree)
+        )
         self.score_decode_rg4 = (
             None
             if candidates
@@ -5206,6 +6214,7 @@ class IndexerV41Plan:
                     page_size,
                     False,
                     row_group=_DECODE_SCORE_ROW_GROUP_ALT,
+                    use_tree=self.use_tree,
                 )
             )
         )
@@ -5227,10 +6236,11 @@ class IndexerV41Plan:
                     row_group=_BLOCKMAX_SMALL_ROW_GROUP,
                 )
             )
-            if self._use_fast_prefill_score(width, page_size, candidates)
+            if (not self.use_tree)
+            and self._use_fast_prefill_score(width, page_size, candidates)
             else None
         )
-        self._blockmax = self._use_blockmax(
+        self._blockmax = (not self.use_tree) and self._use_blockmax(
             width, page_size, topk, candidates, candidate_blocks
         )
         if self._blockmax:
@@ -5279,14 +6289,15 @@ class IndexerV41Plan:
         topk=INDEX_TOPK,
         candidates=False,
         candidate_blocks=False,
+        use_tree=False,
     ) -> list:
         """The kernel calls ``IndexerV41Plan`` of these arguments makes."""
         gather_scores = IndexerV41Plan._gather_from_blocks(
             width, topk, candidate_blocks
         )
         calls = [
-            _score_call(width, page_size, candidates),
-            _score_decode_call(width, page_size, candidates),
+            _score_call(width, page_size, candidates, use_tree=use_tree),
+            _score_decode_call(width, page_size, candidates, use_tree=use_tree),
             *(
                 []
                 if candidates
@@ -5296,6 +6307,7 @@ class IndexerV41Plan:
                         page_size,
                         False,
                         row_group=_DECODE_SCORE_ROW_GROUP_ALT,
+                        use_tree=use_tree,
                     )
                 ]
             ),
@@ -5305,7 +6317,7 @@ class IndexerV41Plan:
         ]
         if candidate_blocks:
             calls.extend(IndexerTopK.calls(width, CANDIDATE_BLOCKS, CANDIDATE_BLOCK))
-        if IndexerV41Plan._use_fast_prefill_score(width, page_size, candidates):
+        if (not use_tree) and IndexerV41Plan._use_fast_prefill_score(width, page_size, candidates):
             calls.append(
                 _blockmax_score_call(
                     width,
@@ -5314,7 +6326,7 @@ class IndexerV41Plan:
                     row_group=_BLOCKMAX_SMALL_ROW_GROUP,
                 )
             )
-        if IndexerV41Plan._use_blockmax(
+        if (not use_tree) and IndexerV41Plan._use_blockmax(
             width, page_size, topk, candidates, candidate_blocks
         ):
             bm_topk = CANDIDATE_BLOCKS if candidate_blocks else topk
@@ -5414,6 +6426,8 @@ class IndexerV41Plan:
         candidate_out=None,
         candidate_out_lengths=None,
         scratch=None,
+        tree_self_logical=None,
+        tree_self_k_slot=None,
     ):
         """Select each row's top positions into ``out``; returns ``(out, scores)``.
 
@@ -5487,11 +6501,17 @@ class IndexerV41Plan:
             buffers = buffers[:-1]
         select_scratch = len(self.select.scratch_specs(rows))
         select_buffers = buffers[2 : 2 + select_scratch]
+        tree_extra = ()
+        if self.use_tree:
+            assert tree_self_logical is not None and tree_self_k_slot is not None, (
+                "tree_self_logical and tree_self_k_slot required when use_tree=True"
+            )
+            tree_extra = (tree_self_logical, tree_self_k_slot)
         if self.candidates:
             if rows <= _DECODE_SCORE_MAX_ROWS:
-                self.score_decode(*args, candidates, candidate_lengths, scores)
+                self.score_decode(*args, candidates, candidate_lengths, scores, *tree_extra)
             else:
-                self.score(*args, candidates, candidate_lengths, scores)
+                self.score(*args, candidates, candidate_lengths, scores, *tree_extra)
             self.select.run(
                 scores,
                 candidate_lengths,
@@ -5508,13 +6528,13 @@ class IndexerV41Plan:
                 and tilelang.cdiv(rows, _DECODE_SCORE_ROW_GROUP_ALT)
                 < tilelang.cdiv(rows, _DECODE_SCORE_ROW_GROUP)
             ):
-                self.score_decode_rg4(*args, scores)
+                self.score_decode_rg4(*args, scores, *tree_extra)
             else:
-                self.score_decode(*args, scores)
+                self.score_decode(*args, scores, *tree_extra)
         elif fast_block_max is not None:
             self._fast_prefill_score(*args, scores, fast_block_max)
         else:
-            self.score(*args, scores)
+            self.score(*args, scores, *tree_extra)
         if self.select_blocks is not None:
             block_values, *block_buffers = buffers[2 + select_scratch :]
             self.select_blocks.run(

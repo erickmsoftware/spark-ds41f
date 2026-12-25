@@ -392,8 +392,10 @@ class DeepseekCompressor(nn.Module):
             ]
         # The ring holds one state per token, so its metadata's page
         # (``state_metadata.block_size``) is its block size.
+        from spark_ds41.spec_decode.top2_tree import TreeDecodeConfig
+
         page = self.state_cache.block_size
-        return gather_calls + [
+        calls = gather_calls + [
             prepare.call(tl.gather_partial_state_kernel, self.requests, page),
             prepare.call(tl.compress_kernel, 2, self.requests, page),
             prepare.call(
@@ -406,6 +408,21 @@ class DeepseekCompressor(nn.Module):
                 rope_dim=rope_dim,
             ),
         ]
+        if TreeDecodeConfig.from_env().enabled:
+            calls.extend([
+                prepare.call(tl.compress_kernel, 2, self.requests, page, use_tree=True),
+                prepare.call(
+                    tl.compress_kernel,
+                    2,
+                    self.requests,
+                    page,
+                    write_kv=True,
+                    kv_page_size=main_page,
+                    rope_dim=rope_dim,
+                    use_tree=True,
+                ),
+            ])
+        return calls
 
     def _sp_projection_call(self):
         """Use the original TP shard's K reduction for the full row projection."""
@@ -539,13 +556,21 @@ class DeepseekCompressor(nn.Module):
             self._pending_values, self._pending_gates, self._pending_tags,
             self._local_ids, page=page,
         )  # fmt: skip
+        tree_kwargs = {}
+        tree_parent = getattr(metadata, "tree_parent", None)
+        if tree_parent is not None:
+            tree_kwargs = dict(
+                tree_parent=tree_parent,
+                tree_positions=metadata.positions,
+            )
         tl.compress(
             rows, 2, values, gates, self.norm.weight,
             metadata.query_start_loc, metadata.request_positions, self._local_ids,
             metadata.slot_mapping, metadata.live_counts, self._latent, self._emitted,
             self._slots, pending_values=self._pending_values,
             pending_gates=self._pending_gates, tags=self._pending_tags, pool=pool,
-            state_slots=state_metadata.slot_mapping, page=page, **kv_kwargs,
+            state_slots=state_metadata.slot_mapping, page=page,
+            **kv_kwargs, **tree_kwargs,
         )  # fmt: skip
 
     def project_sp_local(

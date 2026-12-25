@@ -182,6 +182,12 @@ class DeepseekV41ModelState(DefaultModelState):
                 for layer in module.glp.layers
             )
         )
+        self._tree_state: Any = None
+        self._tree_step_active: bool = False
+        self._tree_step_num_reqs: int = 0
+        self._last_attn_metadata: dict[str, Any] | None = None
+        self._tree_compact_targets: list[tuple[str, str, Any, int, int, int]] | None = None
+        self._tree_compact_plan: Any = None
         self.steered_requests: UvaBackedTensor | None = None
         self._steered_req_ids: set[str] = set()
         self._steering_rows_dirty_len: int = 0
@@ -604,6 +610,13 @@ class DeepseekV41ModelState(DefaultModelState):
     ) -> dict[str, Any]:
         # Runtime prepares attention before model inputs. Capture does the reverse;
         # both paths populate the same persistent packing buffers.
+        ts = self._tree_state
+        if ts is not None:
+            for groups in attn_groups:
+                for group in groups:
+                    builder = group.get_metadata_builder()
+                    if getattr(builder, "_use_tree", False):
+                        builder._tree_state = ts
         self._stage_ced(input_batch, force_full=for_capture)
         metadata = super().prepare_attn(
             input_batch,
@@ -635,11 +648,15 @@ class DeepseekV41ModelState(DefaultModelState):
                     if state.plan is not None:
                         value.decoder = state.decoder_metadata(value)
                         value.decoder.routing_mask = routing_mask
+        self._last_attn_metadata = metadata
         return metadata
 
     def _disk_engram_readers(self) -> list[Any]:
         readers: list[Any] = []
-        for model in getattr(self, "disk_engram_models", ()):
+        models = getattr(self, "disk_engram_models", ()) or (getattr(self, "model", None),)
+        for model in models:
+            if model is None:
+                continue
             for layer in model.layers[model.start_layer : model.end_layer]:
                 engram = getattr(layer, "engram", None)
                 if engram is None:
@@ -803,11 +820,17 @@ class DeepseekV41ModelState(DefaultModelState):
                         model, input_batch, active_layers=seg_engram_layers
                     )
                 )
+                tree_depth = (
+                    self._tree_state.tree_depth[: input_batch.input_ids.shape[0]]
+                    if self._tree_state is not None
+                    else None
+                )
                 model.prepare_disk_engram(
                     input_batch.input_ids,
                     input_batch.query_start_loc,
                     window,
                     early,
+                    tree_depth=tree_depth,
                 )
                 if seg_engram_layers is None or can_prefetch_next:
                     model._pending_engram_prefetch = self._make_engram_prefetch(
@@ -1370,6 +1393,196 @@ class DeepseekV41ModelState(DefaultModelState):
         self._prefetched_engram_ids = None
         self._mm_admit_in_step = False
         self._mm_admit_drain_before_stage = False
+        if self._tree_state is not None:
+            ts = self._tree_state
+            n_tok = min(int(num_tokens), int(ts.tree_depth.shape[0]))
+            ts.tree_is_leaf[:n_tok].zero_()
+            ts.tree_leaf_slot_id[:n_tok].fill_(-1)
+            ts.tree_depth[:n_tok].zero_()
+            ts.tree_parent[:n_tok].zero_()
         for model in self.disk_engram_models:
             model.prepare_dummy_engram(num_tokens)
         return model_inputs
+
+
+    def _discover_tree_compact_targets(self) -> list[tuple[str, str, Any, int, int, int]]:
+        cached = self._tree_compact_targets
+        if cached is not None:
+            return cached
+        targets: list[tuple[str, str, Any, int, int, int]] = []
+        seen: set[str] = set()
+        for model in getattr(self, "disk_engram_models", ()):
+            for layer in model.layers[model.start_layer : model.end_layer]:
+                attn = getattr(layer, "attn", None)
+                if attn is None or getattr(attn, "is_draft", False):
+                    continue
+                swa_layer = getattr(attn, "swa_cache_layer", None)
+                if swa_layer is not None and swa_layer.prefix not in seen:
+                    seen.add(swa_layer.prefix)
+                    targets.append(
+                        ("paged", swa_layer.prefix, swa_layer.kv_cache, int(swa_layer.block_size), 528, 1)
+                    )
+                ratio = int(getattr(attn, "compress_ratio", 0) or 0)
+                if ratio:
+                    owner = attn._owner()
+                    if owner is not None and owner.prefix not in seen:
+                        seen.add(owner.prefix)
+                        targets.append(
+                            ("paged", owner.prefix, owner.kv_cache, int(attn._main_page), 288, ratio)
+                        )
+                indexer = getattr(attn, "indexer", None)
+                if indexer is not None:
+                    k_cache = getattr(indexer, "k_cache", None)
+                    if k_cache is not None and k_cache.prefix not in seen:
+                        seen.add(k_cache.prefix)
+                        idx_ratio = int(getattr(k_cache, "ratio", ratio) or 1)
+                        targets.append(
+                            ("indexer_k", k_cache.prefix, k_cache.kv_cache, int(attn._index_page), 68, idx_ratio)
+                        )
+                comp = getattr(attn, "compressor", None)
+                if comp is not None and getattr(comp, "compress_ratio", 0) == 2:
+                    sc = getattr(comp, "state_cache", None)
+                    if sc is not None and sc.prefix not in seen:
+                        seen.add(sc.prefix)
+                        targets.append(
+                            ("paged", sc.prefix, sc.kv_cache, int(sc.block_size), 4096, 1)
+                        )
+        self._tree_compact_targets = targets
+        return targets
+
+    def postprocess_state(
+        self,
+        idx_mapping: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_computed_tokens: torch.Tensor | None = None,
+    ) -> None:
+        super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
+        if not self._tree_step_active:
+            return
+        ts = self._tree_state
+        meta_map = self._last_attn_metadata
+        num_reqs = self._tree_step_num_reqs
+        self._tree_step_active = False
+        if ts is None or meta_map is None or num_reqs <= 0:
+            return
+        from spark_ds41.spec_decode.top2_tree import (
+            compact_all_caches_by_row,
+            compact_all_caches_by_row_kernel,
+        )
+
+        targets = self._discover_tree_compact_targets()
+        if not getattr(self, "_tree_block0_checked", False):
+            self._tree_block0_checked = True
+            b0_ranges: list[tuple[int, int, str]] = []
+            for kind, prefix, cache, page_size, rec_bytes, ratio in targets:
+                meta = meta_map.get(prefix)
+                if meta is None or getattr(meta, "tree_self_slot", None) is None:
+                    raise RuntimeError(
+                        f"Top-2 tree cache target {prefix!r} missing tree_self_slot metadata"
+                    )
+                if cache.numel() == 0 or ratio <= 1:
+                    continue
+                # Only ratio > 1 caches write leaf scratch slots to Block 0; verify
+                # their Block-0 byte slices never alias across targets.
+                lo = int(cache.data_ptr())
+                hi = lo + int(page_size) * int(rec_bytes)
+                for prev_lo, prev_hi, prev_pfx in b0_ranges:
+                    if lo < prev_hi and prev_lo < hi:
+                        raise RuntimeError(
+                            f"Top-2 tree Block-0 alias between {prev_pfx!r} and {prefix!r}"
+                        )
+                b0_ranges.append((lo, hi, prefix))
+
+        plan = self._tree_compact_plan
+        valid_plan = False
+        if plan is not None:
+            valid_plan = True
+            for pfx, exp_sp, exp_dp, exp_sl, exp_dl in plan["group_checks"]:
+                meta = meta_map.get(pfx)
+                if meta is None:
+                    valid_plan = False
+                    break
+                ss = getattr(meta, "tree_self_slot", None)
+                ds = getattr(meta, "slot_mapping", None)
+                if (
+                    ss is None
+                    or ds is None
+                    or int(ss.data_ptr()) != exp_sp
+                    or int(ds.data_ptr()) != exp_dp
+                    or int(ss.shape[0]) != exp_sl
+                    or int(ds.shape[0]) != exp_dl
+                ):
+                    valid_plan = False
+                    break
+
+        if not valid_plan:
+            c_ptrs, p_strides, s_ptrs, d_ptrs = [], [], [], []
+            s_lens, d_lens, p_sizes, r_bytes, kinds = [], [], [], [], []
+            group_checks = []
+            seen_groups: set[tuple[int, int, int, int]] = set()
+            device = ts.tree_win_src_row.device
+            for kind, prefix, cache, page_size, rec_bytes, _ratio in targets:
+                meta = meta_map.get(prefix)
+                if meta is None:
+                    continue
+                ss = getattr(meta, "tree_self_slot", None)
+                ds = getattr(meta, "slot_mapping", None)
+                if ss is None or ds is None or cache.numel() == 0:
+                    continue
+                view = cache.view(torch.uint8)
+                if view.dim() > 2:
+                    view = view.flatten(1)
+                c_ptr = int(view.data_ptr())
+                stride = int(view.stride(0))
+                sp = int(ss.data_ptr())
+                dp = int(ds.data_ptr())
+                sl = int(ss.shape[0])
+                dl = int(ds.shape[0])
+                gkey = (sp, dp, sl, dl)
+                if gkey not in seen_groups:
+                    seen_groups.add(gkey)
+                    group_checks.append((prefix, sp, dp, sl, dl))
+                c_ptrs.append(c_ptr)
+                p_strides.append(stride)
+                s_ptrs.append(sp)
+                d_ptrs.append(dp)
+                s_lens.append(sl)
+                d_lens.append(dl)
+                p_sizes.append(int(page_size))
+                r_bytes.append(int(rec_bytes))
+                if kind == "indexer_k":
+                    kinds.append(1)
+                elif c_ptr % 4 == 0 and stride % 4 == 0 and int(rec_bytes) % 4 == 0:
+                    kinds.append(2)
+                else:
+                    kinds.append(0)
+            plan = {
+                "group_checks": group_checks,
+                "cache_ptrs": torch.tensor(c_ptrs, dtype=torch.int64, device=device),
+                "page_strides": torch.tensor(p_strides, dtype=torch.int64, device=device),
+                "self_slot_ptrs": torch.tensor(s_ptrs, dtype=torch.int64, device=device),
+                "dst_slot_ptrs": torch.tensor(d_ptrs, dtype=torch.int64, device=device),
+                "self_slot_lens": torch.tensor(s_lens, dtype=torch.int32, device=device),
+                "dst_slot_lens": torch.tensor(d_lens, dtype=torch.int32, device=device),
+                "page_sizes": torch.tensor(p_sizes, dtype=torch.int32, device=device),
+                "rec_bytes": torch.tensor(r_bytes, dtype=torch.int32, device=device),
+                "kinds": torch.tensor(kinds, dtype=torch.int32, device=device),
+                "kernel": compact_all_caches_by_row_kernel(),
+            }
+            self._tree_compact_plan = plan
+
+        compact_all_caches_by_row(
+            plan["cache_ptrs"],
+            plan["page_strides"],
+            plan["self_slot_ptrs"],
+            plan["dst_slot_ptrs"],
+            plan["self_slot_lens"],
+            plan["dst_slot_lens"],
+            plan["page_sizes"],
+            plan["rec_bytes"],
+            plan["kinds"],
+            ts.tree_win_src_row,
+            ts.tree_win_dst_row,
+            num_reqs,
+            kernel=plan["kernel"],
+        )
