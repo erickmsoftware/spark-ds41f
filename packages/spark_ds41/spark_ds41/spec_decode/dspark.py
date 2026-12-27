@@ -1437,7 +1437,7 @@ class DSparkSpeculator(DFlashSpeculator):
         self._last_propose_active_steps = 0
         self._last_propose_is_compact = False
         draft_tokens = super().propose(*args, **kwargs)
-        ts = self._tree_state
+        ts = getattr(self, "_tree_state", None)
         if (
             ts is not None
             and not kwargs.get("dummy_run", False)
