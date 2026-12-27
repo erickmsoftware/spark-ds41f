@@ -2024,3 +2024,44 @@ def test_tree_extra_slots_gated_by_uncertainty():
     if 0 < b_lo_0 < 4 * 7:
         assert b_lo_1 > b_lo_0
         assert t_lo_1 > t_lo_0
+
+
+def test_tree_extra_slots_blocked_when_marginal_cost_exceeds_leaf_ceiling():
+    """Verify extra_slots does not donate on high-row batches (code-c16) where the
+    non-wave marginal row cost exceeds the top-2 leaf ceiling p_hit0, while still
+    donating on uncertain lower-row batches (prose-c16)."""
+    def run_case(n_reqs: int, row_confs: list[float], extra_slots: int):
+        req_ids = {f"r{i}": 6 for i in range(n_reqs)}
+        drafts = {f"r{i}": list(range(5)) for i in range(n_reqs)}
+        confs = np.tile(np.array(row_confs, dtype=np.float32), (n_reqs, 1))
+        # Pad width to 7 to match c90 (drafts=7, usual_drafts=5).
+        padded = np.zeros((n_reqs, 7), dtype=np.float32)
+        padded[:, :5] = confs
+        mgr = make_manager(padded, row_cost=0.049)
+        mgr.num_draft_steps = 7
+        mgr.calibrated_high_row_cost_scale = 0.75
+        mgr.wide_row_cost_knee = 24
+        mgr.calibrated_wide_row_cost_scale = 0.78
+        mgr.req_states.req_id_to_index = {f"r{i}": i for i in range(n_reqs)}
+        mgr.calibrated_confidence = True
+        mgr._tree_extra_slots = extra_slots
+        mgr._tree_tau_batched = 0.18
+        mgr._tree_p_hit0 = 0.52
+        total = mgr.get_num_tokens(req_ids, drafts)
+        return total, mgr._step_cutoff, mgr._batch_budget[2]
+
+    # code-c16-like: high survival pushes rows high enough that marginal_nw >= 0.52.
+    code_confs = [0.85, 0.72, 0.45, 0.20, 0.10]
+    t_c0, c_c0, b_c0 = run_case(16, code_confs, 0)
+    t_c1, c_c1, b_c1 = run_case(16, code_confs, 1)
+    assert b_c1 == b_c0
+    assert t_c1 == t_c0
+    assert c_c1 == c_c0
+
+    # prose-c16-like: lower row count -> marginal_nw < 0.52 and leaf EV >= tau_eff.
+    prose_confs = [0.62, 0.30, 0.15, 0.08, 0.04]
+    t_p0, _, b_p0 = run_case(16, prose_confs, 0)
+    t_p1, _, b_p1 = run_case(16, prose_confs, 1)
+    assert b_p0 > 0
+    assert b_p1 > b_p0
+    assert t_p1 > t_p0

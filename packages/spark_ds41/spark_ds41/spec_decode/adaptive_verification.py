@@ -875,32 +875,43 @@ class AdaptiveVerificationManager:
         ):
             tau_b = float(getattr(self, "_tree_tau_batched", 0.15))
             p_hit0 = float(getattr(self, "_tree_p_hit0", 0.52))
-            live_mask = valid & (survival_probability >= cutoff)
-            live_counts = live_mask.sum(axis=1)
-            s_prefix = np.ones_like(survival_probability)
-            if step_steps > 1:
-                s_prefix[:, 1:] = survival_probability[:, :-1]
-            leaf_ev_upper = np.where(
-                live_mask, s_prefix * (1.0 - stale_f64) * p_hit0, -1.0
+            k_ref = min(draft_budget, len(scores) - 1)
+            r_ref = int(rows[k_ref])
+            c_nw_prev, c_nw_next = self._step_cost(
+                np.array([r_ref, r_ref + 1]),
+                num_sampling_requests=cost_reqs,
+                whole_waves=False,
             )
-            donatable = (
-                (live_counts >= 1)
-                & (live_counts < scheduled_drafts)
-                & (leaf_ev_upper.max(axis=1) >= tau_b)
+            marginal_nw = float(
+                expected_tokens[k_ref] * (c_nw_next - c_nw_prev) / costs[k_ref]
             )
-            donatable_reqs = int(donatable.sum())
-            if donatable_reqs > 0:
-                k_ref = min(draft_budget, len(scores) - 1)
-                marginal_s = float(
-                    expected_tokens[k_ref]
-                    * (costs[k_ref + 1] - costs[k_ref])
-                    / costs[k_ref]
+            if marginal_nw < p_hit0:
+                tau_eff = max(tau_b, 0.5 * marginal_nw)
+                live_mask = valid & (survival_probability >= cutoff)
+                live_counts = live_mask.sum(axis=1)
+                s_prefix = np.ones_like(survival_probability)
+                if step_steps > 1:
+                    s_prefix[:, 1:] = survival_probability[:, :-1]
+                leaf_ev_upper = np.where(
+                    live_mask, s_prefix * (1.0 - stale_f64) * p_hit0, -1.0
                 )
-                draft_budget = min(
-                    max_draft_budget,
-                    draft_budget + extra_slots * donatable_reqs,
+                donatable = (
+                    (live_counts >= 1)
+                    & (live_counts < scheduled_drafts)
+                    & (leaf_ev_upper.max(axis=1) >= tau_eff)
                 )
-                cutoff = max(cutoff, min(BATCH_CUTOFF_CAP, marginal_s))
+                donatable_reqs = int(donatable.sum())
+                if donatable_reqs > 0:
+                    marginal_s = float(
+                        expected_tokens[k_ref]
+                        * (costs[k_ref + 1] - costs[k_ref])
+                        / costs[k_ref]
+                    )
+                    draft_budget = min(
+                        max_draft_budget,
+                        draft_budget + extra_slots * donatable_reqs,
+                    )
+                    cutoff = max(cutoff, min(BATCH_CUTOFF_CAP, marginal_s))
         self._step_cutoff = cutoff
         # The confidences come from an estimator that learns only from admitted
         # live drafts, so a long run of empty budgets -- or of device DeadRows
