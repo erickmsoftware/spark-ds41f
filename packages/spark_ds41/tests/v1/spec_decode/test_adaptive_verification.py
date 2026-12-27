@@ -2051,7 +2051,7 @@ def test_tree_extra_slots_blocked_when_marginal_cost_exceeds_leaf_ceiling():
         return total, mgr._step_cutoff, mgr._batch_budget[2]
 
     # code-c16-like: high survival pushes rows high enough that marginal_nw >= 0.52.
-    code_confs = [0.85, 0.72, 0.45, 0.20, 0.10]
+    code_confs = [0.95, 0.90, 0.85, 0.55, 0.30]
     t_c0, c_c0, b_c0 = run_case(16, code_confs, 0)
     t_c1, c_c1, b_c1 = run_case(16, code_confs, 1)
     assert b_c1 == b_c0
@@ -2059,7 +2059,7 @@ def test_tree_extra_slots_blocked_when_marginal_cost_exceeds_leaf_ceiling():
     assert c_c1 == c_c0
 
     # prose-c16-like: lower row count -> marginal_nw < 0.52 and leaf EV >= tau_eff.
-    prose_confs = [0.62, 0.30, 0.15, 0.08, 0.04]
+    prose_confs = [0.55, 0.30, 0.15, 0.08, 0.04]
     t_p0, _, b_p0 = run_case(16, prose_confs, 0)
     t_p1, _, b_p1 = run_case(16, prose_confs, 1)
     assert b_p0 > 0
