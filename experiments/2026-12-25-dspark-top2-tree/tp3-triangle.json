@@ -9,7 +9,7 @@
     "container": {
       "image": "spark-ds41f:c90-r10k-top2-tree",
       "expected_labels": {
-        "local.spark-ds41f.spark_ds41.tree": "e14b8056228ebbbcf13a5ea29e89a44ab33b2ea549590b10526604575e6dd7d8",
+        "local.spark-ds41f.spark_ds41.tree": "14e205a97844ff0da7b29cb7f79eec6615e596bab7bbf3c6227727a426b059d1",
         "local.spark-ds41f.sparknet.tree": "e22b3d5abdb0c3450db6f468d8596b484216b8ee",
         "local.spark-ds41f.tilelang.tree": "77ea965158e0df2ff571063cb1d108482a75c534",
         "local.spark-ds41f.vllm.tree": "241a380016332b7e4e0548e5b8b55a08d4990b14",
