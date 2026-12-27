@@ -219,6 +219,15 @@ class DFlashSpeculator(DraftModelSpeculator):
             and num_reqs <= decode_max[active_query_per_req]
         )
 
+    def _on_fullgraph_replay(
+        self,
+        batch_desc: BatchExecutionDescriptor,
+        active_spec: int,
+        step_query_per_req: int,
+        has_native_query: bool,
+    ) -> None:
+        del batch_desc, active_spec, step_query_per_req, has_native_query
+
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         wants_full = cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
         if (
@@ -1129,6 +1138,10 @@ class DFlashSpeculator(DraftModelSpeculator):
                     num_reqs, n_spec
                 )[:, active_spec:].fill_(-1)
             self.query_cudagraph_manager.run_fullgraph(batch_desc)
+            if not dummy_run:
+                self._on_fullgraph_replay(
+                    batch_desc, active_spec, step_query_per_req, has_native_query
+                )
             if not dummy_run and live > 0:
                 from spark_ds41.expert_slots.cache import GlobalExpertSlotPool
 

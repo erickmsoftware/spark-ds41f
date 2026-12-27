@@ -403,6 +403,8 @@ class DSparkSpeculator(DFlashSpeculator):
         self._last_propose_has_top2: bool = False
         self._last_propose_active_steps: int = 0
         self._last_propose_is_compact: bool = False
+        self._last_propose_mg_stride: int = 0
+        self._graph_propose_meta: dict[tuple[int, int], tuple[int, bool, int, bool]] = {}
         self._tree_state: Any = None
         self._tree_step_active: bool = False
         # Set by ``load_model``: whether the draft steps measure the margin and the
@@ -968,6 +970,7 @@ class DSparkSpeculator(DFlashSpeculator):
         is_compact = compact_query and active_steps < n_spec
         self._last_propose_is_compact = bool(is_compact)
         step_width = active_steps if is_compact else n_spec
+        self._last_propose_mg_stride = int(step_width)
         num_sample = num_reqs * step_width
         sample_hidden, conf_sample_hidden = _select_sample_hidden(
             self,
@@ -1265,7 +1268,9 @@ class DSparkSpeculator(DFlashSpeculator):
         active_steps = _resolve_active_spec_steps(self, num_speculative_tokens)
         self._last_propose_active_steps = int(active_steps)
         is_compact = compact_query and active_steps < n_spec
+        self._last_propose_is_compact = bool(is_compact)
         step_width = active_steps if is_compact else n_spec
+        self._last_propose_mg_stride = int(step_width)
         num_sample = num_reqs * step_width
         sample_hidden, conf_sample_hidden = _select_sample_hidden(
             self,
@@ -1424,18 +1429,57 @@ class DSparkSpeculator(DFlashSpeculator):
             **run_kwargs,
         )
         self._last_propose_has_top2 = False
+        self._last_propose_mg_stride = 0
         self._sample_sequential(
             num_reqs,
             head_hidden,
             num_speculative_tokens=num_speculative_tokens,
             compact_query=compact_query,
         )
+        if num_reqs > 0 and num_tokens_padded % num_reqs == 0:
+            gmeta = getattr(self, "_graph_propose_meta", None)
+            if gmeta is None:
+                gmeta = {}
+                self._graph_propose_meta = gmeta
+            gmeta[(int(num_tokens_padded), int(num_tokens_padded // num_reqs))] = (
+                int(self._last_propose_active_steps),
+                bool(self._last_propose_is_compact),
+                int(self._last_propose_mg_stride),
+                bool(self._last_propose_has_top2),
+            )
 
+    def _on_fullgraph_replay(
+        self,
+        batch_desc: Any,
+        active_spec: int,
+        step_query_per_req: int,
+        has_native_query: bool,
+    ) -> None:
+        n_spec = self.num_speculative_steps
+        gmeta = getattr(self, "_graph_propose_meta", None)
+        key = (int(batch_desc.num_tokens), int(step_query_per_req))
+        if gmeta is not None and key in gmeta:
+            cap_steps, cap_compact, cap_mg_stride, cap_has_top2 = gmeta[key]
+            self._last_propose_active_steps = min(int(active_spec), int(cap_steps))
+            self._last_propose_is_compact = bool(cap_compact)
+            self._last_propose_mg_stride = int(cap_mg_stride)
+            self._last_propose_has_top2 = bool(cap_has_top2)
+        else:
+            is_compact = bool(has_native_query and active_spec < n_spec)
+            self._last_propose_active_steps = min(int(active_spec), n_spec)
+            self._last_propose_is_compact = is_compact
+            self._last_propose_mg_stride = int(active_spec if is_compact else n_spec)
+            self._last_propose_has_top2 = bool(
+                getattr(self, "_enable_top2_branch", False)
+                and getattr(self.model, "draft_logits_local_layout", None) is not None
+            )
 
     @torch.inference_mode()
     def propose(self, *args, **kwargs) -> torch.Tensor:
         self._last_propose_active_steps = 0
         self._last_propose_is_compact = False
+        self._last_propose_mg_stride = 0
+        self._last_propose_has_top2 = False
         draft_tokens = super().propose(*args, **kwargs)
         ts = getattr(self, "_tree_state", None)
         if (
@@ -1451,6 +1495,8 @@ class DSparkSpeculator(DFlashSpeculator):
                 recorded_steps = int(getattr(self, "_last_propose_active_steps", 0))
                 if recorded_steps > 0:
                     active_spec = min(recorded_steps, n_spec)
+                elif num_spec_tokens == 0:
+                    active_spec = 0
                 else:
                     active_spec = (
                         n_spec
@@ -1459,11 +1505,16 @@ class DSparkSpeculator(DFlashSpeculator):
                     )
                 from spark_ds41.spec_decode.top2_tree import scatter_top2_buffers
 
+                mg_stride = int(getattr(self, "_last_propose_mg_stride", 0)) or (
+                    active_spec
+                    if getattr(self, "_last_propose_is_compact", False) and active_spec > 0
+                    else n_spec
+                )
                 src_mg = (
-                    self._draft_top2_margins_flat[: num_reqs * active_spec].view(
-                        num_reqs, active_spec
+                    self._draft_top2_margins_flat[: num_reqs * mg_stride].view(
+                        num_reqs, mg_stride
                     )
-                    if self._last_propose_is_compact
+                    if mg_stride != n_spec
                     and hasattr(self, "_draft_top2_margins_flat")
                     else self.draft_top2_margins
                 )
@@ -1475,6 +1526,6 @@ class DSparkSpeculator(DFlashSpeculator):
                     input_batch.idx_mapping,
                     num_reqs,
                     active_spec,
-                    bool(self._last_propose_has_top2),
+                    bool(getattr(self, "_last_propose_has_top2", False)),
                 )
         return draft_tokens

@@ -1736,3 +1736,117 @@ def test_scatter_top2_buffers_compact_margin_stride():
         assert torch.equal(dst_mg[req, :active_spec], src_mg[b, :active_spec])
         assert torch.all(dst_ru[req, active_spec:] == -1)
         assert torch.all(dst_mg[req, active_spec:] == 1e6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_dspark_propose_fullgraph_replay_margin_stride():
+    """Verify DSparkSpeculator.propose() preserves compact margin stride across CUDA graph replay."""
+    from types import SimpleNamespace
+    from spark_ds41.spec_decode.dflash import DFlashSpeculator
+    from spark_ds41.spec_decode.dspark import DSparkSpeculator
+
+    device = torch.device("cuda")
+    max_reqs, n_spec = 16, 7
+
+    def _make_stub():
+        s = object.__new__(DSparkSpeculator)
+        s.num_speculative_steps = n_spec
+        s.draft_runner_up_tokens = torch.zeros(
+            (max_reqs, n_spec), dtype=torch.int64, device=device
+        )
+        s._draft_top2_margins_flat = torch.zeros(
+            max_reqs * n_spec, dtype=torch.float32, device=device
+        )
+        s.draft_top2_margins = s._draft_top2_margins_flat.view(max_reqs, n_spec)
+        s.draft_tokens = torch.zeros((max_reqs, n_spec), dtype=torch.int64, device=device)
+        s._enable_top2_branch = True
+        s.model = SimpleNamespace(draft_logits_local_layout=("bf16", 128, 64))
+        s._graph_propose_meta = {}
+        s._tree_state = SimpleNamespace(
+            runner_up_tokens=torch.full((max_reqs, n_spec), -99, dtype=torch.int64, device=device),
+            top2_margins=torch.full((max_reqs, n_spec), -99.0, dtype=torch.float32, device=device),
+        )
+        return s
+
+    orig_propose = DFlashSpeculator.propose
+    try:
+        # 1) Compact query_len=5, num_reqs=16, batch_desc.num_tokens=80 (no _sample_sequential call).
+        s = _make_stub()
+        s._graph_propose_meta[(80, 5)] = (5, True, 5, True)
+        expected_ru = torch.arange(16 * n_spec, dtype=torch.int64, device=device).view(16, n_spec) + 1000
+        expected_mg = torch.arange(16 * 5, dtype=torch.float32, device=device).view(16, 5) * 0.1 + 0.5
+        s.draft_runner_up_tokens.copy_(expected_ru)
+        s._draft_top2_margins_flat[: 16 * 5].copy_(expected_mg.reshape(-1))
+        # Poison tail beyond 16*5 with zeros so stride-7 misread would look like bucket-0!
+        s._draft_top2_margins_flat[16 * 5 :].zero_()
+        idx_map = torch.tensor(list(reversed(range(16))), dtype=torch.int64, device=device)
+        ib = SimpleNamespace(num_reqs=16, idx_mapping=idx_map)
+
+        def _fake_replay_compact(self, input_batch, *args, **kwargs):
+            self._on_fullgraph_replay(SimpleNamespace(num_tokens=80), 5, 5, True)
+            return self.draft_tokens[: input_batch.num_reqs]
+
+        DFlashSpeculator.propose = _fake_replay_compact
+        s.propose(ib, num_speculative_tokens=5)
+        for b in range(16):
+            req = int(idx_map[b].item())
+            assert torch.equal(s._tree_state.runner_up_tokens[req, :5], expected_ru[b, :5])
+            assert torch.equal(s._tree_state.top2_margins[req, :5], expected_mg[b, :5])
+            assert torch.all(s._tree_state.runner_up_tokens[req, 5:] == -1)
+            assert torch.all(s._tree_state.top2_margins[req, 5:] == 1e6)
+
+        # 2) Padded compact replay: num_reqs=9, batch_desc.num_tokens=50, step_query_per_req=5.
+        s = _make_stub()
+        s._graph_propose_meta[(50, 5)] = (5, True, 5, True)
+        expected_ru = torch.arange(10 * n_spec, dtype=torch.int64, device=device).view(10, n_spec) + 2000
+        expected_mg = torch.arange(10 * 5, dtype=torch.float32, device=device).view(10, 5) * 0.25 + 1.0
+        s.draft_runner_up_tokens[:10].copy_(expected_ru)
+        s._draft_top2_margins_flat[: 10 * 5].copy_(expected_mg.reshape(-1))
+        idx_map = torch.tensor([12, 3, 7, 1, 14, 0, 8, 5, 11], dtype=torch.int64, device=device)
+        ib = SimpleNamespace(num_reqs=9, idx_mapping=idx_map)
+
+        def _fake_replay_padded(self, input_batch, *args, **kwargs):
+            self._on_fullgraph_replay(SimpleNamespace(num_tokens=50), 5, 5, True)
+            return self.draft_tokens[: input_batch.num_reqs]
+
+        DFlashSpeculator.propose = _fake_replay_padded
+        s.propose(ib, num_speculative_tokens=5)
+        for b in range(9):
+            req = int(idx_map[b].item())
+            assert torch.equal(s._tree_state.runner_up_tokens[req, :5], expected_ru[b, :5])
+            assert torch.equal(s._tree_state.top2_margins[req, :5], expected_mg[b, :5])
+            assert torch.all(s._tree_state.runner_up_tokens[req, 5:] == -1)
+            assert torch.all(s._tree_state.top2_margins[req, 5:] == 1e6)
+
+        # 3) Non-compact query_len=7 replay: num_reqs=2, batch_desc.num_tokens=14 (also tests fallback path).
+        s = _make_stub()
+        expected_ru = torch.arange(2 * n_spec, dtype=torch.int64, device=device).view(2, n_spec) + 3000
+        expected_mg = torch.arange(2 * n_spec, dtype=torch.float32, device=device).view(2, n_spec) * 0.5 + 0.25
+        s.draft_runner_up_tokens[:2].copy_(expected_ru)
+        s.draft_top2_margins[:2].copy_(expected_mg)
+        idx_map = torch.tensor([6, 2], dtype=torch.int64, device=device)
+        ib = SimpleNamespace(num_reqs=2, idx_mapping=idx_map)
+
+        def _fake_replay_full(self, input_batch, *args, **kwargs):
+            self._on_fullgraph_replay(SimpleNamespace(num_tokens=14), 7, 7, False)
+            return self.draft_tokens[: input_batch.num_reqs]
+
+        DFlashSpeculator.propose = _fake_replay_full
+        s.propose(ib, num_speculative_tokens=7)
+        for b in range(2):
+            req = int(idx_map[b].item())
+            assert torch.equal(s._tree_state.runner_up_tokens[req], expected_ru[b])
+            assert torch.equal(s._tree_state.top2_margins[req], expected_mg[b])
+
+        # 4) num_speculative_tokens=0 early return invalidates runner-up/margins.
+        def _fake_replay_zero(self, input_batch, *args, **kwargs):
+            return self.draft_tokens[: input_batch.num_reqs]
+
+        DFlashSpeculator.propose = _fake_replay_zero
+        s.propose(ib, num_speculative_tokens=0)
+        for b in range(2):
+            req = int(idx_map[b].item())
+            assert torch.all(s._tree_state.runner_up_tokens[req] == -1)
+            assert torch.all(s._tree_state.top2_margins[req] == 1e6)
+    finally:
+        DFlashSpeculator.propose = orig_propose
